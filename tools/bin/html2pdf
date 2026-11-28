@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# html2pdf <entrada.html> [saida.pdf]  — Chrome/Chromium headless; A4 se o HTML não definir @page.
+set -euo pipefail
+in="${1:?uso: html2pdf entrada.html [saida.pdf]}"
+out="${2:-${in%.*}.pdf}"
+[ -f "$in" ] || { echo "html2pdf: não existe: $in" >&2; exit 1; }
+chrome="${CHROME:-}"
+if [ -z "$chrome" ]; then
+  for c in "/c/Program Files/Google/Chrome/Application/chrome.exe" \
+           "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" \
+           "/c/Program Files/Microsoft/Edge/Application/msedge.exe" \
+           "$(command -v google-chrome 2>/dev/null)" "$(command -v chromium 2>/dev/null)" "$(command -v chromium-browser 2>/dev/null)"; do
+    [ -n "$c" ] && [ -x "$c" ] && { chrome="$c"; break; }
+  done
+fi
+[ -n "$chrome" ] || { echo "html2pdf: Chrome/Chromium não encontrado (defina CHROME)" >&2; exit 1; }
+if command -v cygpath >/dev/null; then
+  url="file:///$(cygpath -m "$(realpath "$in")")"; target="$(cygpath -w "$(realpath -m "$out")")"
+else
+  url="file://$(realpath "$in")"; target="$(realpath -m "$out")"
+fi
+"$chrome" --headless=new --disable-gpu --no-sandbox --no-pdf-header-footer --print-to-pdf="$target" "$url" >/dev/null 2>&1
+head -c 5 "$out" 2>/dev/null | grep -q '%PDF' || { echo "html2pdf: falhou ao gerar $out" >&2; exit 1; }
+echo "$out ($(wc -c < "$out") bytes)"

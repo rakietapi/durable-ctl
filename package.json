@@ -1,0 +1,39 @@
+{
+  "name": "durable-ctl",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "models": "node src/cli/models.ts",
+    "typecheck": "tsc -p .",
+    "smoke": "node src/cli/smoke.ts",
+    "team-smoke": "node src/cli/team-smoke.ts",
+    "start": "node src/main.ts",
+    "files-smoke": "node src/cli/files-smoke.ts",
+    "memory": "node src/cli/memory.ts",
+    "memory-smoke": "node src/cli/memory-smoke.ts",
+    "setup:tools": "node scripts/setup-tools.mjs",
+    "check:private": "node scripts/check-private.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/chord": "^1.7.0",
+    "@earendil-works/pi-ai": "^1.7.0",
+    "@earendil-works/pi-codemode": "^1.7.0",
+    "@earendil-works/pi-durable": "^1.7.0",
+    "@earendil-works/pi-schema": "^1.7.0",
+    "discord.js": "^14.28.1",
+    "dotenv": "^18.0.10",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

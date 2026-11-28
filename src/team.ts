@@ -1,0 +1,125 @@
+// Opens the durable Session and makes sure every agent has its conversation, configured from SOUL.md and .env.
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import {
+	type Conversation,
+	type ConversationId,
+	createRegistry,
+	Harness,
+	type HarnessSettings,
+	type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { AGENT_NAMES, AGENT_TOOLS, MEMORY_TOOLS, type AgentConfig, type AgentName, config, loadAgent } from "./config.ts";
+import { assertModel, openModels } from "./models.ts";
+import { Roster, TeamTools } from "./extensions/team.ts";
+import { FileTools } from "./extensions/files.ts";
+import { WebTools } from "./extensions/web.ts";
+import { createMemoryExtension } from "./extensions/memory.ts";
+import { openMemory } from "./memory/index.ts";
+import type { MemoryStore } from "./memory/store.ts";
+import { pruneScratch, scratchSection } from "./scratch.ts";
+import { agentShellEnv, toolsInstalled } from "./shell-env.ts";
+
+const context = BACKGROUND_CONTEXT;
+
+export type Team = {
+	harness: Harness;
+	agents: Map<AgentName, { config: AgentConfig; conversation: Conversation }>;
+	nameOf(conversationId: ConversationId): AgentName | undefined;
+	memory: MemoryStore | undefined;
+	close(): Promise<void>;
+};
+
+const baseSettings = {
+	toolExecution: "parallel",
+	retry: { maxRetries: 4 },
+	stream: { timeoutMs: 300_000 },
+	// A failed run (model error, turn limit) still lets queued messages from colleagues run.
+	afterFailedRun: "continue",
+} satisfies HarnessSettings;
+
+export async function openTeam(log: (line: string) => void = console.log): Promise<Team> {
+	mkdirSync(config.dataDir, { recursive: true });
+	const pruned = pruneScratch();
+	if (pruned > 0) log(`[scratch] ${pruned} arquivo(s) antigo(s) removido(s)`);
+	const pruneTimer = setInterval(() => pruneScratch(), 864e5);
+	pruneTimer.unref();
+	const configs = AGENT_NAMES.map(loadAgent);
+	const models = await openModels(config.dataDir);
+	for (const agent of configs) assertModel(models, agent.model, `modelo de ${agent.name}`);
+
+	const shellEnv = agentShellEnv();
+	if (!toolsInstalled()) log("[tools] tools/python ausente: rode `npm run setup:tools` (pandas, openpyxl, docx, pdf...)");
+	const memory = await openMemory(log);
+	const extensions = [CodingTools, WebTools, TeamTools, FileTools, ...(memory ? [createMemoryExtension(memory, log)] : [])];
+	const settings: HarnessSettings = { ...baseSettings, extensions };
+	const registry = createRegistry();
+	for (const extension of extensions) registry.install(extension);
+	const toolsByName = new Map<string, ToolRegistration>();
+	for (const extension of extensions) for (const tool of extension.tools ?? []) toolsByName.set(tool.name, tool);
+
+	const harness = await Harness.open(
+		await openNodeSqliteStorage(join(config.dataDir, "durable.sqlite")),
+		{
+			models,
+			registry,
+			settings,
+			env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? process.cwd(), shellEnv }),
+			onReport: (report) => log(`[durable] ${report.kind}: ${report.error instanceof Error ? report.error.message : String(report.error)}`),
+		},
+		context,
+	);
+
+	const roster = { ...((await harness.snapshot(Roster, context))?.agents ?? {}) };
+	const agents: Team["agents"] = new Map();
+	for (const agent of configs) {
+		let conversation = roster[agent.name] ? await harness.conversation(roster[agent.name]!, context) : undefined;
+		if (conversation === undefined) {
+			conversation = await harness.createConversation({ ownership: { kind: "ownerless" } }, context);
+			await harness.commit(async (tx) => {
+				(await tx.doc(Roster)).agents[agent.name] = conversation!.id;
+			}, context);
+			roster[agent.name] = conversation.id;
+			log(`[team] ${agent.name}: nova conversa ${conversation.id}`);
+		}
+		// Applied on every start, so SOUL.md / .env edits take effect after a restart.
+		const wanted = AGENT_TOOLS[agent.name].filter((name) => memory || !(MEMORY_TOOLS as readonly string[]).includes(name));
+		const tools = wanted.map((name) => {
+			const tool = toolsByName.get(name);
+			if (!tool) throw new Error(`Tool desconhecida em AGENT_TOOLS.${agent.name}: ${name}`);
+			return tool;
+		});
+		await conversation.configure(
+			{
+				model: agent.model,
+				thinkingLevel: (agent.thinkingLevel as ModelThinkingLevel | undefined) ?? null,
+				instructions: `${agent.instructions}\n\n${scratchSection(agent.name)}`,
+				cwd: agent.cwd,
+				tools,
+				maxTurns: config.maxTurns,
+			},
+			context,
+		);
+		agents.set(agent.name, { config: agent, conversation });
+		log(`[team] ${agent.name}: ${agent.model.provider}/${agent.model.modelId} (${agent.thinkingLevel ?? "padrão"}), cwd ${agent.cwd}`);
+	}
+
+	// Continue whatever the last process left: runs, colleague messages, reminders.
+	harness.resume();
+
+	return {
+		harness,
+		agents,
+		nameOf: (id) => [...agents].find(([, a]) => a.conversation.id === id)?.[0],
+		memory,
+		close: async () => {
+			await harness.close(context);
+			await memory?.close();
+		},
+	};
+}

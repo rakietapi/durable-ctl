@@ -1,0 +1,6 @@
+node_modules/
+.env
+data/
+tools/python/
+config/*.local.json
+config/*.local.txt

@@ -1,0 +1,8 @@
+# Ferramentas das agentes para dados e documentos (instale com: npm run setup:tools)
+pandas
+openpyxl
+xlsxwriter
+python-docx
+pypdf
+matplotlib
+markdown

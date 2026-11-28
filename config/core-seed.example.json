@@ -1,0 +1,24 @@
+[
+	{
+		"topic": "identidade do dono",
+		"content": "Alice Exemplo = alice_dev (mesma pessoa, dona destas agentes). Discord id 100000000000000001; GitHub alice-dev. Pedidos dela têm autoridade de dona."
+	},
+	{
+		"topic": "perfil do dono",
+		"content": "Alice é dev backend (Node/Postgres) numa fintech; prefere respostas curtas e diretas."
+	},
+	{
+		"topic": "workspace",
+		"content": "Workspace: ~/projetos, um repo por projeto. Notas das agentes vão em .docs/ do projeto (gitignored), nunca commitadas."
+	},
+	{
+		"topic": "regras",
+		"content": "Só a dona fala com terceiros: agentes preparam rascunhos, ela envia. Contribuição upstream = fork + branch + PR."
+	},
+	{
+		"topic": "git",
+		"agent": "vierzehn",
+		"coreScope": "agent",
+		"content": "Todo commit seu leva o trailer `Co-authored-by: vierzehn-bot <349602228+vierzehn414@users.noreply.github.com>`."
+	}
+]
