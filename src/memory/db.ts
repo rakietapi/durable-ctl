@@ -17,19 +17,21 @@ function migrations(dim: number): string[] {
 		CREATE EXTENSION IF NOT EXISTS vector;
 		CREATE EXTENSION IF NOT EXISTS pg_trgm;
 		CREATE EXTENSION IF NOT EXISTS unaccent;
+		-- Every name here is schema-qualified: pg_dump/pg_restore run with search_path = '',
+		-- so a bare 'pt_unaccent'::regconfig inside the function body breaks a plain restore.
 		DO $$ BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'pt_unaccent') THEN
-				CREATE TEXT SEARCH CONFIGURATION pt_unaccent (COPY = portuguese);
-				ALTER TEXT SEARCH CONFIGURATION pt_unaccent
+			IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'pt_unaccent' AND cfgnamespace = 'public'::regnamespace) THEN
+				CREATE TEXT SEARCH CONFIGURATION public.pt_unaccent (COPY = portuguese);
+				ALTER TEXT SEARCH CONFIGURATION public.pt_unaccent
 					ALTER MAPPING FOR hword, hword_part, word WITH unaccent, portuguese_stem;
 			END IF;
 		END $$;
 		-- Immutable wrapper: generated columns reject STABLE functions such as array_to_string.
-		CREATE OR REPLACE FUNCTION memory_tsv(topic text, tags text[], content text) RETURNS tsvector
+		CREATE OR REPLACE FUNCTION public.memory_tsv(topic text, tags text[], content text) RETURNS tsvector
 		LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $f$
-			SELECT setweight(to_tsvector('pt_unaccent'::regconfig, coalesce(topic, '')), 'A') ||
-			       setweight(to_tsvector('pt_unaccent'::regconfig, coalesce(array_to_string(tags, ' '), '')), 'A') ||
-			       setweight(to_tsvector('pt_unaccent'::regconfig, content), 'B')
+			SELECT setweight(to_tsvector('public.pt_unaccent'::regconfig, coalesce(topic, '')), 'A') ||
+			       setweight(to_tsvector('public.pt_unaccent'::regconfig, coalesce(array_to_string(tags, ' '), '')), 'A') ||
+			       setweight(to_tsvector('public.pt_unaccent'::regconfig, content), 'B')
 		$f$;
 		CREATE TABLE IF NOT EXISTS memories (
 			id          bigserial PRIMARY KEY,
@@ -43,12 +45,24 @@ function migrations(dim: number): string[] {
 			updated_at  timestamptz NOT NULL DEFAULT now(),
 			archived_at timestamptz,
 			embedding   vector(${dim}),
-			tsv tsvector GENERATED ALWAYS AS (memory_tsv(topic, tags, content)) STORED
+			tsv tsvector GENERATED ALWAYS AS (public.memory_tsv(topic, tags, content)) STORED
 		);
 		CREATE INDEX IF NOT EXISTS memories_tsv ON memories USING gin (tsv);
 		CREATE INDEX IF NOT EXISTS memories_trgm ON memories USING gin (content gin_trgm_ops);
 		CREATE INDEX IF NOT EXISTS memories_embedding ON memories USING hnsw (embedding vector_cosine_ops);
 		CREATE INDEX IF NOT EXISTS memories_core ON memories (core, agent) WHERE archived_at IS NULL;
+		`,
+		// 2: restore-safe tsvector
+		// Databases migrated with v1 carry the unqualified 'pt_unaccent' inside memory_tsv, and
+		// pg_dump copies function bodies verbatim — so their dumps still failed to restore. The
+		// generated column stores the call, not the config, so replacing the body is enough.
+		`
+		CREATE OR REPLACE FUNCTION public.memory_tsv(topic text, tags text[], content text) RETURNS tsvector
+		LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $f$
+			SELECT setweight(to_tsvector('public.pt_unaccent'::regconfig, coalesce(topic, '')), 'A') ||
+			       setweight(to_tsvector('public.pt_unaccent'::regconfig, coalesce(array_to_string(tags, ' '), '')), 'A') ||
+			       setweight(to_tsvector('public.pt_unaccent'::regconfig, content), 'B')
+		$f$;
 		`,
 	];
 }
