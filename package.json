@@ -12,7 +12,13 @@
     "memory": "node src/cli/memory.ts",
     "memory-smoke": "node src/cli/memory-smoke.ts",
     "setup:tools": "node scripts/setup-tools.mjs",
-    "check:private": "node scripts/check-private.mjs"
+    "check:private": "node scripts/check-private.mjs",
+    "service:install": "node scripts/service.mjs install",
+    "service:remove": "node scripts/service.mjs remove",
+    "service:status": "node scripts/service.mjs status",
+    "guard-test": "node src/cli/guard-test.ts",
+    "guard-smoke": "node src/cli/guard-smoke.ts",
+    "usage": "node src/cli/usage-report.ts"
   },
   "keywords": [],
   "author": "",

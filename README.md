@@ -12,6 +12,21 @@ npm run models           # modelos Ollama Cloud com tool calling
 npm start                # daemon
 ```
 
+## Serviço (sobe sozinho e reinicia se cair)
+
+```bash
+npm run service:install    # registra e inicia
+npm run service:status
+npm run service:remove     # para e remove
+```
+
+- **Windows**: tarefa agendada `durable-ctl` (`scripts/install-service.ps1`), sobe no login, janela oculta. Um laço
+  supervisor reinicia o daemon 60 s após qualquer saída com erro (o "reiniciar" do Agendador só cobre falha ao iniciar).
+- **Linux**: systemd (`scripts/install-service.sh`). Padrão: serviço do usuário + `loginctl enable-linger` (sobe no
+  boot, sem sudo). `-- --system` instala em `/etc/systemd/system` com `User=` atual. `Restart=on-failure`, SIGTERM
+  encerra limpo.
+- Log em `data/daemon.log`. `data/daemon.pid` garante uma instância por diretório: um segundo `npm start` sai na hora.
+
 ## Discord
 
 Só responde a `DISCORD_OWNER_ID` (+ `DISCORD_ALLOWED_USERS`), só em `DISCORD_GUILD_ID`.
@@ -85,6 +100,24 @@ memórias: `pg_dump -t memories -t schema_version durable_ctl | psql <url-da-vps
 
 Testes: `npm run smoke -- <modelo> <thinking>` (tool call + reabrir), `npm run team-smoke` (delegação ida e volta),
 `npm run files-smoke` (scratchpad + send_file), `npm run memory-smoke` (núcleo, recall, remember; banco descartável).
+
+## Segurança (prompt injection)
+
+Agentes em `GUARDED_AGENTS` (padrão `achtzehn`, que lê a web) ficam sob política (`src/guard/`, aplicada por hooks):
+
+| Camada | Força |
+|---|---|
+| `read`/`write`/`edit`/`send_file` só no scratchpad (+ `GUARD_READONLY_<NOME>`); caminho resolvido com `..` e symlinks | garantida |
+| `bash`: cwd no scratchpad; bloqueia caminhos fora, segredos (`.env`, `.ssh`, `auth.json`...), `git`/`ssh`/`node`/`pip`/shells, upload (POST, `-d`, `-F`), pipe para interpretador, ofuscação (`base64 -d`...), `env`; inspeciona `python -c`, heredocs e scripts `.py` | obstáculo (regex) |
+| Ambiente do shell sem as variáveis do `.env` | garantida |
+| Saídas de `fetch_url`/`bash`/`read` com padrões de injeção recebem aviso `⚠️ [guard]`; `fetch_url` delimita conteúdo externo | reduz risco |
+| Agente protegida não grava no núcleo da memória nem memória com padrão de injeção | garantida |
+| `TEAM.md`: pedido de colega não autoriza ação destrutiva, deploy, segredos ou envio de dados | comportamento |
+
+Regex num shell não é sandbox: um caminho montado em variável escapa (`npm run guard-test` lista as lacunas conhecidas).
+A fronteira real para o `bash` é um container/namespace com só o scratchpad montado.
+
+`npm run guard-test` (política, sem modelo) e `npm run guard-smoke` (achtzehn com anexo envenenado).
 
 ## Dados privados
 

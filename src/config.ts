@@ -101,6 +101,15 @@ export const config = {
 	/** Channel for messages that have no origin channel (scheduled work, reports). */
 	notifyChannelId: optional("DISCORD_NOTIFY_CHANNEL_ID"),
 	maxTurns: Number(optional("MAX_TURNS") ?? 60),
+	/**
+	 * Agents that handle untrusted content (web, downloads): file tools jailed to their scratchpad (+ GUARD_READONLY_<NOME>),
+	 * restricted bash, no core-memory writes, injection flags on outside content. Comma-separated; "none" disables.
+	 */
+	guardedAgents: (optional("GUARDED_AGENTS") ?? "achtzehn")
+		.split(",")
+		.map((s) => s.trim().toLowerCase())
+		.filter((s) => s && s !== "none"),
+	guardReadOnly: (name: string) => (optional(`GUARD_READONLY_${name.toUpperCase()}`) ?? "").split(",").map((s) => s.trim()).filter(Boolean),
 	/** Fuso para exibir horários (schedule). */
 	timeZone: optional("TIMEZONE") ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
 	memory: {

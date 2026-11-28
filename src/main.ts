@@ -1,8 +1,20 @@
 // durable-ctl daemon: the four agents as durable conversations, driven over Discord.
+import { config } from "./config.ts";
 import { startDiscord } from "./discord.ts";
+import { acquireDaemonLock } from "./lock.ts";
+import { teeToLogFile } from "./log-file.ts";
 import { openTeam } from "./team.ts";
 
-const log = (line: string) => console.log(`${new Date().toISOString().slice(11, 19)} ${line}`);
+teeToLogFile(process.argv);
+
+const log = (line: string) => console.log(`${new Date().toLocaleString("sv-SE")} ${line}`);
+
+const lock = acquireDaemonLock(config.dataDir);
+if (!lock.ok) {
+	// Exit 0: a supervisor must not restart-loop because another instance is already serving.
+	log(`[daemon] já rodando (PID ${lock.pid}); saindo.`);
+	process.exit(0);
+}
 
 const team = await openTeam(log);
 const stopDiscord = await startDiscord(team, log);

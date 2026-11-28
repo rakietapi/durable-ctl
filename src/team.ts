@@ -19,10 +19,12 @@ import { assertModel, openModels } from "./models.ts";
 import { Roster, TeamTools } from "./extensions/team.ts";
 import { FileTools } from "./extensions/files.ts";
 import { WebTools } from "./extensions/web.ts";
+import { createGuardExtension } from "./extensions/guard.ts";
 import { createMemoryExtension } from "./extensions/memory.ts";
+import type { AgentPolicy } from "./guard/policy.ts";
 import { openMemory } from "./memory/index.ts";
 import type { MemoryStore } from "./memory/store.ts";
-import { pruneScratch, scratchSection } from "./scratch.ts";
+import { pruneScratch, scratchDirOf, scratchSection } from "./scratch.ts";
 import { agentShellEnv, toolsInstalled } from "./shell-env.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -56,7 +58,26 @@ export async function openTeam(log: (line: string) => void = console.log): Promi
 	const shellEnv = agentShellEnv();
 	if (!toolsInstalled()) log("[tools] tools/python ausente: rode `npm run setup:tools` (pandas, openpyxl, docx, pdf...)");
 	const memory = await openMemory(log);
-	const extensions = [CodingTools, WebTools, TeamTools, FileTools, ...(memory ? [createMemoryExtension(memory, log)] : [])];
+	// Guarded agents work in their scratchpad; the guard extension enforces it.
+	const policies = new Map<string, { policy: AgentPolicy; cwd: string }>();
+	for (const agent of configs) {
+		if (!config.guardedAgents.includes(agent.name)) continue;
+		const scratch = scratchDirOf(agent.name);
+		agent.cwd = scratch;
+		policies.set(agent.name, {
+			cwd: scratch,
+			policy: { readWrite: [scratch], readOnly: config.guardReadOnly(agent.name), restrictBash: true, untrusted: true },
+		});
+		log(`[guard] ${agent.name}: arquivos e bash restritos a ${scratch}`);
+	}
+	const extensions = [
+		...(policies.size ? [createGuardExtension(policies, log)] : []),
+		CodingTools,
+		WebTools,
+		TeamTools,
+		FileTools,
+		...(memory ? [createMemoryExtension(memory, log)] : []),
+	];
 	const settings: HarnessSettings = { ...baseSettings, extensions };
 	const registry = createRegistry();
 	for (const extension of extensions) registry.install(extension);
