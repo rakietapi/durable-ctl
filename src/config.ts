@@ -101,6 +101,23 @@ export const config = {
 	/** Channel for messages that have no origin channel (scheduled work, reports). */
 	notifyChannelId: optional("DISCORD_NOTIFY_CHANNEL_ID"),
 	maxTurns: Number(optional("MAX_TURNS") ?? 60),
+	/** Tool rounds per run, per agent (MAX_TURNS_<NOME>); research loops are the costliest, so they get less. */
+	maxTurnsOf: (name: string) =>
+		Number(optional(`MAX_TURNS_${name.toUpperCase()}`) ?? { achtzehn: 25, sechzehn: 30, zwanzig: 40 }[name] ?? optional("MAX_TURNS") ?? 60),
+	/**
+	 * Context budget per agent (CONTEXT_MAX_TOKENS[_<NOME>]): above it the older history is summarized (compaction).
+	 * Ollama Cloud models have ~1M windows, so the library default would only compact near 1M: every request would
+	 * resend the whole history.
+	 */
+	contextMaxTokensOf: (name: string) =>
+		Number(optional(`CONTEXT_MAX_TOKENS_${name.toUpperCase()}`) ?? optional("CONTEXT_MAX_TOKENS") ?? 64_000),
+	/** Recent context a compaction keeps verbatim. */
+	contextKeepTokens: Number(optional("CONTEXT_KEEP_TOKENS") ?? 12_000),
+	/**
+	 * A Discord message arriving after this many idle minutes starts a fresh context (with a short handoff of the last
+	 * answer); 0 disables. Long-term continuity comes from memory (recall), not from resending old transcripts.
+	 */
+	idleResetMinutes: Number(optional("CONTEXT_IDLE_RESET_MIN") ?? 45),
 	/**
 	 * Agents that handle untrusted content (web, downloads): file tools jailed to their scratchpad (+ GUARD_READONLY_<NOME>),
 	 * restricted bash, no core-memory writes, injection flags on outside content. Comma-separated; "none" disables.

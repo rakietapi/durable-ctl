@@ -101,6 +101,20 @@ memórias: `pg_dump -t memories -t schema_version durable_ctl | psql <url-da-vps
 Testes: `npm run smoke -- <modelo> <thinking>` (tool call + reabrir), `npm run team-smoke` (delegação ida e volta),
 `npm run files-smoke` (scratchpad + send_file), `npm run memory-smoke` (núcleo, recall, remember; banco descartável).
 
+## Economia de tokens
+
+O custo é dominado por reenviar contexto (cada requisição manda o histórico da conversa). Controles:
+- **Teto de contexto por agente** (`CONTEXT_MAX_TOKENS`, padrão 64k): acima dele o histórico antigo é resumido.
+  Os modelos do Ollama Cloud têm janela de ~1M, então sem isso nada era compactado.
+- **Contexto novo por tarefa**: mensagem no Discord após `CONTEXT_IDLE_RESET_MIN` (45) min ociosa, com contexto > 8k,
+  recomeça com uma nota de passagem (a última resposta); o resto fica no `recall` e no histórico. `!reset` força.
+- **`fetch_url`**: 12k caracteres por padrão (era 40k); com `find` devolve só os trechos relevantes (4k), filtrados
+  localmente. Tira navegação, rodapés e comentários HTML.
+- **`maxTurns` por agente** (`MAX_TURNS_<NOME>`).
+
+`npm run usage` mostra o consumo real por agente (cache, contexto médio/máximo, o que cada tool despeja);
+`npm run context-smoke` testa compactação e reset.
+
 ## Segurança (prompt injection)
 
 Agentes em `GUARDED_AGENTS` (padrão `achtzehn`, que lê a web) ficam sob política (`src/guard/`, aplicada por hooks):

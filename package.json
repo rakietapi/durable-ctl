@@ -18,7 +18,8 @@
     "service:status": "node scripts/service.mjs status",
     "guard-test": "node src/cli/guard-test.ts",
     "guard-smoke": "node src/cli/guard-smoke.ts",
-    "usage": "node src/cli/usage-report.ts"
+    "usage": "node src/cli/usage-report.ts",
+    "context-smoke": "node src/cli/context-smoke.ts"
   },
   "keywords": [],
   "author": "",

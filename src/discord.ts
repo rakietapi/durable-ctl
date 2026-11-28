@@ -10,6 +10,7 @@ import { type EntryRecord, InboxDoc, LiveDoc, type LiveState } from "@earendil-w
 import { Client, Events, GatewayIntentBits, type Message, type SendableChannels } from "discord.js";
 import { type AgentName, config } from "./config.ts";
 import { SEND_FILE_TOOL, type SendFileDetails } from "./extensions/files.ts";
+import { freshContextIfIdle } from "./context.ts";
 import { Route } from "./extensions/team.ts";
 import { scratchDirOf } from "./scratch.ts";
 import type { Team } from "./team.ts";
@@ -204,6 +205,13 @@ export async function startDiscord(team: Team, log: (line: string) => void = con
 				return;
 			}
 
+			const fresh = await freshContextIfIdle(team.harness, conversation).catch((error) => {
+				log(`[context] ${name}: reset falhou: ${error instanceof Error ? error.message : error}`);
+				return { reset: false } as const;
+			});
+			if (fresh.reset) {
+				log(`[context] ${name}: contexto renovado (${Math.round(fresh.idleMinutes)} min ociosa, ${Math.round(fresh.contextTokens / 1000)}k tokens arquivados)`);
+			}
 			const attachments = await saveAttachments(message);
 			if (!text && attachments.length === 0) return;
 			const author = describeAuthor(message);

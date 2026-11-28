@@ -8,6 +8,7 @@ import {
 	type ConversationId,
 	createRegistry,
 	Harness,
+	type CompactionSettings,
 	type HarnessSettings,
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
@@ -79,6 +80,22 @@ export async function openTeam(log: (line: string) => void = console.log): Promi
 		...(memory ? [createMemoryExtension(memory, log)] : []),
 	];
 	const settings: HarnessSettings = { ...baseSettings, extensions };
+	/**
+	 * Compaction keyed to a token budget instead of the model window: the library triggers at
+	 * contextWindow - reserveTokens, so reserve = window - budget. Background compaction starts a quarter earlier,
+	 * so the request rarely has to wait for the summary.
+	 */
+	const compactionFor = (agent: AgentConfig): CompactionSettings => {
+		const window = models.getModel(agent.model.provider, agent.model.modelId)?.contextWindow ?? 128_000;
+		const budget = Math.min(config.contextMaxTokensOf(agent.name), window - 16_384);
+		return {
+			enabled: true,
+			reserveTokens: window - budget,
+			keepRecentTokens: Math.min(config.contextKeepTokens, Math.floor(budget / 3)),
+			backgroundTokens: Math.floor(budget / 4),
+		};
+	};
+
 	const registry = createRegistry();
 	for (const extension of extensions) registry.install(extension);
 	const toolsByName = new Map<string, ToolRegistration>();
@@ -122,12 +139,16 @@ export async function openTeam(log: (line: string) => void = console.log): Promi
 				instructions: `${agent.instructions}\n\n${scratchSection(agent.name)}`,
 				cwd: agent.cwd,
 				tools,
-				maxTurns: config.maxTurns,
+				maxTurns: config.maxTurnsOf(agent.name),
+				compaction: compactionFor(agent),
 			},
 			context,
 		);
 		agents.set(agent.name, { config: agent, conversation });
-		log(`[team] ${agent.name}: ${agent.model.provider}/${agent.model.modelId} (${agent.thinkingLevel ?? "padrão"}), cwd ${agent.cwd}`);
+		log(
+			`[team] ${agent.name}: ${agent.model.provider}/${agent.model.modelId} (${agent.thinkingLevel ?? "padrão"}), ` +
+				`contexto até ${Math.round(config.contextMaxTokensOf(agent.name) / 1000)}k, ${config.maxTurnsOf(agent.name)} turnos, cwd ${agent.cwd}`,
+		);
 	}
 
 	// Continue whatever the last process left: runs, colleague messages, reminders.
