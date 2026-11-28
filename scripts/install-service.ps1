@@ -7,7 +7,12 @@ $root = Split-Path -Parent $PSScriptRoot
 if ($Remove) {
     Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction SilentlyContinue
-    # Stop-ScheduledTask ends only the shell; the node child keeps running. Stop it through its lock file.
+    # Stop-ScheduledTask does not reliably end the supervisor loop: kill it FIRST, or it restarts node 60 s later.
+    $escaped = [Management.Automation.WildcardPattern]::Escape($root)
+    Get-CimInstance Win32_Process -Filter "name='powershell.exe'" |
+        Where-Object { $_.CommandLine -like "*$escaped*while*main.ts*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    # Then the daemon itself, through its lock file.
     $pidFile = Join-Path $root "data\daemon.pid"
     if (Test-Path $pidFile) {
         $daemon = [int](Get-Content $pidFile)
