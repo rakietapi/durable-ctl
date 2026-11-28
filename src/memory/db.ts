@@ -70,9 +70,11 @@ function migrations(dim: number): string[] {
 export async function migrate(db: Db, dim: number): Promise<void> {
 	const client = await db.connect();
 	try {
-		await client.query("CREATE TABLE IF NOT EXISTS schema_version (version int PRIMARY KEY, applied_at timestamptz DEFAULT now())");
-		// One migrator at a time (two daemons, or a CLI next to the daemon).
+		// One migrator at a time (two daemons, or a CLI next to the daemon). The lock comes before
+		// any DDL: concurrent CREATE TABLE IF NOT EXISTS schema_version races in the catalog, and
+		// the loser dies on "duplicate key value violates unique constraint pg_type_typname_nsp_index".
 		await client.query("SELECT pg_advisory_lock(hashtext('durable_ctl_migrate'))");
+		await client.query("CREATE TABLE IF NOT EXISTS schema_version (version int PRIMARY KEY, applied_at timestamptz DEFAULT now())");
 		const { rows } = await client.query<{ v: number | null }>("SELECT max(version) AS v FROM schema_version");
 		const current = rows[0]?.v ?? 0;
 		const all = migrations(dim);
