@@ -11,6 +11,7 @@ import { Client, Events, GatewayIntentBits, type Message, type SendableChannels 
 import { type AgentName, config } from "./config.ts";
 import { SEND_FILE_TOOL, type SendFileDetails } from "./extensions/files.ts";
 import { freshContextIfIdle } from "./context.ts";
+import { TURN_LIMIT_SUMMARY } from "./extensions/budget.ts";
 import { Route } from "./extensions/team.ts";
 import { scratchDirOf } from "./scratch.ts";
 import type { Team } from "./team.ts";
@@ -267,6 +268,8 @@ export async function startDiscord(team: Team, log: (line: string) => void = con
 		let posted = cursors.data.posted[name] ?? watch.value.entries.at(-1)?.id ?? 0;
 		let lastFailure = JSON.stringify((watch.value.docs["pi.live"] as LiveState | undefined)?.runFailure ?? null);
 		let busy = false;
+		/** Inputs this gateway submitted to ask for a turn-limit summary; their own failure is not retried. */
+		const summaryInputs = new Set<string>();
 		const onEntry = async (entry: EntryRecord) => {
 			const message = entry.model?.[0];
 			// Files from send_file: upload what the tool copied to the outbox.
@@ -313,7 +316,22 @@ export async function startDiscord(team: Team, log: (line: string) => void = con
 			if (failure !== lastFailure) {
 				lastFailure = failure;
 				const f = live?.runFailure;
-				if (f && f.reason !== "aborted" && f.reason !== "reset") {
+				if (f?.reason === "turn_limit" && !f.inputs.some((id) => summaryInputs.has(String(id)))) {
+					// Never end silently: ask for what was done, once (a summary run that hits the limit is not retried).
+					await post(`⏳ limite de rodadas atingido (${String(f.detail ?? "")}); pedindo o resumo do que foi feito...`);
+					const submission = await conversation
+						.submit(
+							{
+								type: "input",
+								content: TURN_LIMIT_SUMMARY,
+								entry: { kind: "team.turn-limit", data: { detail: String(f.detail ?? "") } },
+								requestId: `turn-limit:${String(f.taskId)}`,
+							},
+							context,
+						)
+						.catch((error) => log(`[discord] ${name}: resumo após limite falhou: ${error}`));
+					if (submission) summaryInputs.add(String(submission.id));
+				} else if (f && f.reason !== "aborted" && f.reason !== "reset") {
 					await post(`⚠️ execução encerrada sem resposta: \`${f.reason}\`${f.detail ? ` ${short(String(f.detail), 400)}` : ""}`);
 				}
 			}

@@ -110,10 +110,12 @@ O custo é dominado por reenviar contexto (cada requisição manda o histórico 
   recomeça com uma nota de passagem (a última resposta); o resto fica no `recall` e no histórico. `!reset` força.
 - **`fetch_url`**: 12k caracteres por padrão (era 40k); com `find` devolve só os trechos relevantes (4k), filtrados
   localmente. Tira navegação, rodapés e comentários HTML.
-- **`maxTurns` por agente** (`MAX_TURNS_<NOME>`).
+- **Limite de rodadas** (`MAX_TURNS_<NOME>`; 60 para achtzehn/sechzehn, 100 para vierzehn/zwanzig): proteção contra
+  loop, não controle de custo. Faltando 3 rodadas a agente é avisada para fechar (e de novo na última); se mesmo assim
+  bater no limite, o gateway pede um resumo do que foi feito, sem ferramentas. Nenhuma tarefa termina em silêncio.
 
 `npm run usage` mostra o consumo real por agente (cache, contexto médio/máximo, o que cada tool despeja);
-`npm run context-smoke` testa compactação e reset.
+`npm run context-smoke` testa compactação e reset; `npm run turns-smoke`, o aviso de fim de rodadas.
 
 ## Segurança (prompt injection)
 

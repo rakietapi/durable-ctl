@@ -20,6 +20,7 @@ import { assertModel, openModels } from "./models.ts";
 import { Roster, TeamTools } from "./extensions/team.ts";
 import { FileTools } from "./extensions/files.ts";
 import { WebTools } from "./extensions/web.ts";
+import { BudgetTools } from "./extensions/budget.ts";
 import { createGuardExtension } from "./extensions/guard.ts";
 import { createMemoryExtension } from "./extensions/memory.ts";
 import type { AgentPolicy } from "./guard/policy.ts";
@@ -77,6 +78,7 @@ export async function openTeam(log: (line: string) => void = console.log): Promi
 		WebTools,
 		TeamTools,
 		FileTools,
+		BudgetTools,
 		...(memory ? [createMemoryExtension(memory, log)] : []),
 	];
 	const settings: HarnessSettings = { ...baseSettings, extensions };

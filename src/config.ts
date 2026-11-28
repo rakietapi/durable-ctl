@@ -101,9 +101,13 @@ export const config = {
 	/** Channel for messages that have no origin channel (scheduled work, reports). */
 	notifyChannelId: optional("DISCORD_NOTIFY_CHANNEL_ID"),
 	maxTurns: Number(optional("MAX_TURNS") ?? 60),
-	/** Tool rounds per run, per agent (MAX_TURNS_<NOME>); research loops are the costliest, so they get less. */
+	/**
+	 * Tool rounds per run, per agent (MAX_TURNS_<NOME>). A runaway-loop guard, not a cost control: with the context
+	 * budget each round costs at most ~CONTEXT_MAX_TOKENS, and real tasks (a DB migration, a long research) need 30-60
+	 * rounds. A few rounds before it the agent is told to wrap up; hitting it anyway asks for a summary of the work.
+	 */
 	maxTurnsOf: (name: string) =>
-		Number(optional(`MAX_TURNS_${name.toUpperCase()}`) ?? { achtzehn: 25, sechzehn: 30, zwanzig: 40 }[name] ?? optional("MAX_TURNS") ?? 60),
+		Number(optional(`MAX_TURNS_${name.toUpperCase()}`) ?? optional("MAX_TURNS") ?? { achtzehn: 60, sechzehn: 60 }[name] ?? 100),
 	/**
 	 * Context budget per agent (CONTEXT_MAX_TOKENS[_<NOME>]): above it the older history is summarized (compaction).
 	 * Ollama Cloud models have ~1M windows, so the library default would only compact near 1M: every request would

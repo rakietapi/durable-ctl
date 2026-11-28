@@ -19,7 +19,8 @@
     "guard-test": "node src/cli/guard-test.ts",
     "guard-smoke": "node src/cli/guard-smoke.ts",
     "usage": "node src/cli/usage-report.ts",
-    "context-smoke": "node src/cli/context-smoke.ts"
+    "context-smoke": "node src/cli/context-smoke.ts",
+    "turns-smoke": "node src/cli/turns-smoke.ts"
   },
   "keywords": [],
   "author": "",
