@@ -12,7 +12,7 @@ import { type AgentName, config } from "./config.ts";
 import { SEND_FILE_TOOL, type SendFileDetails } from "./extensions/files.ts";
 import { freshContextIfIdle } from "./context.ts";
 import { TURN_LIMIT_SUMMARY } from "./extensions/budget.ts";
-import { Route } from "./extensions/team.ts";
+import { Route, Epoch, holdAgent, resumeAgent } from "./extensions/team.ts";
 import { scratchDirOf } from "./scratch.ts";
 import type { Team } from "./team.ts";
 
@@ -182,18 +182,39 @@ export async function startDiscord(team: Team, log: (line: string) => void = con
 			text = text.trim();
 			const command = text.toLowerCase();
 			if (command === "!stop") {
-				await conversation.abort(context);
-				await message.react("🛑").catch(() => {});
+				// Pausa completa: época incrementa, fila de colegas sai, turno ao vivo cai.
+				const epoch = await holdAgent(conversation, name, "!stop no Discord", context);
+				await message
+					.reply({
+						content: `🛑 **${name}**: em pausa (época ${epoch}). Fila de colegas retirada; pedidos novos ficam retidos. \`!retoma\` para voltar.`,
+						allowedMentions: { parse: [] },
+					})
+					.catch(() => message.react("🛑").catch(() => {}));
+				return;
+			}
+			if (command === "!retoma") {
+				// Destrava a portaria; ninguém é acordado — a fila nova de colegas passa a ser entregue.
+				const epoch = await resumeAgent(conversation, name, "!retoma no Discord", context);
+				await message
+					.reply({
+						content: `▶️ **${name}**: retomada (época ${epoch}). Ninguém foi acordado; pedidos novos passam a ser entregues.`,
+						allowedMentions: { parse: [] },
+					})
+					.catch(() => message.react("▶️").catch(() => {}));
 				return;
 			}
 			if (command === "!status") {
 				const live = await team.harness.snapshot(LiveDoc, conversation.id, context);
 				const inbox = await team.harness.snapshot(InboxDoc, conversation.id, context);
+				const epoch = await team.harness.snapshot(Epoch, conversation.id, context);
 				const usage = (await team.harness.usage(context)).models;
 				await message.reply({
 					content:
 						`**${name}**: ${live?.run ? `trabalhando (turno ${live.run.turns})` : "ociosa"}` +
 						`, fila: ${inbox?.items?.length ?? 0}` +
+						(epoch?.held
+							? `, **em pausa** (época ${String(epoch.n)}: ${String(epoch.reason ?? "")}, por ${String(epoch.by ?? "?")})`
+							: `, época ${String(epoch?.n ?? 0)}`) +
 						(live?.runFailure ? `\núltima falha: ${live.runFailure.reason}` : "") +
 						`\ntokens: ${Object.entries(usage).map(([m, u]) => `${m} ${u.totalTokens}`).join(", ")}`,
 					allowedMentions: { parse: [] },

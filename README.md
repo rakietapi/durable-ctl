@@ -36,7 +36,7 @@ vem de `DISCORD_PEOPLE=id:Nome`. A resposta final é um reply à sua mensagem. U
 - você responde (reply) a uma mensagem dela, ou
 - a mensagem está no canal dela (`DISCORD_CHANNEL_<NOME>`, opcional).
 
-Comandos (mencionando a agente): `!status`, `!stop` (aborta a execução atual), `!reset` (contexto novo).
+Comandos (mencionando a agente): `!status`, `!stop` (pausa mecânica — ver "Época" abaixo), `!retoma`, `!reset` (contexto novo).
 Mensagem enquanto ela trabalha corrige o rumo da execução atual (steer).
 
 Ela responde no canal de onde veio o pedido. Delegações (`📨 → vierzehn: ...`) e agendamentos (`⏰`) aparecem
@@ -156,6 +156,30 @@ typo em `exclude`, causa de conexão no log).
   devolve `[resposta de X] ...` à remetente, que segue a partir daí.
 - `schedule(when, message)`: task dorme até a hora (`30m`, `2h`, ISO) e acorda a agente com `[lembrete agendado] ...`.
 - Mensagens recebidas com o daemon parado são buscadas no Discord ao subir (idempotente por id da mensagem).
+- `team_hold(agent|all, motivo)` / `team_resume(agent|all, motivo)`: as agentes também comandam pausas entre si
+  (ex.: a sechzehn trava a zwanzig quando ela entra em repetição).
+
+## Época: pausa, retoma e portaria (fencing)
+
+Cada conversa de agente carrega documento durável `team.epoch`: `{ n, held, reason, by, at }`. `n` só cresce —
+pausa incrementa e trava, retoma incrementa e destrava. Sobrevive a restart, compaction e crash: é o relógio
+lógico que separa "antes" de "depois" de uma ordem de parar.
+
+- **Pausa** é evento mecânico, não texto para a fila: incrementa a época, retira da conversa tudo o que estava
+  enfileirado (pedidos de colegas em espera não viram turnos depois de abort) e aborta o turno ao vivo.
+- **Portaria**: toda entrega de mensagem (pedidos entre agentes, lembretes agendados) consulta a época do
+  destinatário no momento de entregar. Em pausa, a mensagem NÃO vira turno: vai para `team.hold-retained`
+  (registro de auditoria, invisível ao modelo, custo zero de tokens) e o remetente recebe
+  `[X está em pausa (época N): '<motivo>' — pedido retido]`. O dono nunca é travado: pode falar com agente
+  em pausa a qualquer momento.
+- **Retoma** incrementa a época e destrava. NÃO acorda ninguém: a colega fica ociosa até ter trabalho real.
+- **Aborto qualquer** (pausa, `!stop`, cascade de tarefas) retira o que estava enfileirado — substitui o
+  antigo `onAbort: "keep"`, que era exatamente o que permitia mensagens meia-hora-velhas virarem turnos novos.
+
+Operar por Discord: `@zwanzig !stop` pausa, `@zwanzig !retoma` destrava, `!status` mostra a época/estado.
+Com o daemon parado: `npm run team:pausa -- <nome|all> "motivo"` e `npm run team:retoma -- <nome|all> "motivo"`
+(o CLI recusa se o daemon estiver de pé: use o Discord). Smoke determinístico do mecanismo, sem modelo:
+`npm run hold-smoke`.
 
 ## Arquivos
 

@@ -1,8 +1,10 @@
 // Team extension: agents message each other (ask_agent) and schedule future work for themselves (schedule).
 // Both run as durable background tasks: a restart, a crash, or the sender finishing its turn loses nothing.
+import { type Context, BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
 	AssistantEntry,
+	type Conversation,
 	type ConversationId,
 	defineDoc,
 	defineExtension,
@@ -10,6 +12,7 @@ import {
 	defineTool,
 	SubmissionSettled,
 	type TaskId,
+	type Tx,
 } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { config } from "../config.ts";
@@ -37,6 +40,77 @@ export const Route = defineDoc<{ channelId?: string; replyTo?: string }>({
 	checkpointWhen: () => false,
 });
 
+/**
+ * Época da conversa: contador monótono + estado de pausa (fencing). `n` só cresce: a pausa
+ * incrementa e trava, a retoma incrementa e destrava. Sobrevive a restart, compaction e crash —
+ * é o relógio lógico que separa "antes" de "depois" de uma ordem de parar. Entregas consultam o
+ * estado: em pausa, pedidos de colegas e lembretes são RETIDOS (registro de auditoria, sem turno,
+ * sem modelo) e os remetentes são avisados. O dono (Ighor) nunca é travado pelo fence.
+ */
+export const Epoch = defineDoc<{ n: number; held: boolean; reason?: string; by?: string; at?: number }>({
+	kind: "team.epoch",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ n: 0, held: false }),
+	checkpointWhen: () => false,
+});
+
+// ─── Pausa e retoma (época) ─────────────────────────────────────────────────
+
+const backgroundContext = BACKGROUND_CONTEXT;
+
+/** Grava a próxima época da conversa. Chamar dentro de um commit em andamento. */
+async function bumpEpoch(
+	tx: Tx,
+	conversationId: ConversationId,
+	patch: { held: boolean; reason: string; by: string; at: number },
+): Promise<number> {
+	const epoch = await tx.doc(Epoch, conversationId);
+	epoch.n += 1;
+	epoch.held = patch.held;
+	epoch.reason = patch.reason;
+	epoch.by = patch.by;
+	epoch.at = patch.at;
+	return epoch.n;
+}
+
+/**
+ * Pausa mecânica (o caminho de `!stop` e de `team:pausa`): trava a época e esvazia a conversa —
+ * a fila de colegas é RETIRADA (não mantida) e o turno ao vivo é abortado. Durável: se algo cair
+ * no meio, o restart refaz o que faltou. Devolve a época nova.
+ */
+export async function holdAgent(
+	conversation: Conversation,
+	by: string,
+	reason: string,
+	ctx: Context = backgroundContext,
+): Promise<number> {
+	const n = await conversation.commit(
+		(tx) => bumpEpoch(tx, conversation.id, { held: true, reason, by, at: Date.now() }),
+		ctx,
+	);
+	await conversation.abort(ctx);
+	return n;
+}
+
+/**
+ * Retoma: incrementa a época e destrava. NÃO acorda ninguém — silêncio é o padrão; a colega fica
+ * ociosa até ter trabalho real. Devolve a época nova.
+ */
+export async function resumeAgent(
+	conversation: Conversation,
+	by: string,
+	reason: string,
+	ctx: Context = backgroundContext,
+): Promise<number> {
+	return conversation.commit(
+		(tx) => bumpEpoch(tx, conversation.id, { held: false, reason, by, at: Date.now() }),
+		ctx,
+	);
+}
+
 function textOf(message: AssistantMessage | undefined): string {
 	return (message?.content ?? []).flatMap((c) => (c.type === "text" ? [c.text] : [])).join("").trim();
 }
@@ -53,6 +127,41 @@ type AskInput = {
 type AskState = { phase: "deliver" } | { phase: "collect" } | { phase: "report"; report: string };
 
 /**
+ * Pausa durável (o caminho da tool `team_hold`): duas fases — grava a época e depois esvazia a
+ * conversa. Se o daemon cair entre elas, o task recomeça em `stop`: o abort é idempotente e o
+ * bump, no pior caso, incrementa a época mais uma vez (inofensivo: épocas só precisam crescer).
+ */
+export const HoldTask = defineTask<
+	{ conversationId: ConversationId; reason: string; by: string },
+	{ phase: "bump" } | { phase: "stop" },
+	null
+>({
+	name: "team.hold",
+	version: 1,
+	initial: () => ({ phase: "bump" }),
+	phases: {
+		bump: async (task, runtime, context) => {
+			await runtime.commit(async (tx) => {
+				await bumpEpoch(tx, task.input.conversationId, {
+					held: true,
+					reason: task.input.reason,
+					by: task.input.by,
+					at: runtime.now(),
+				});
+				return { status: "running", checkpoint: { phase: "stop" } };
+			}, context);
+		},
+		stop: async (task, runtime, context) => {
+			const target = await runtime.conversation(task.input.conversationId, context);
+			if (target) await target.abort(context);
+			await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
+		},
+	},
+	abort: (_task, runtime, context) =>
+		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+});
+
+/**
  * Delivers one message to another agent, parks until it is answered (holding no process), and reports the answer
  * back to the sender as a new input. Request IDs make every step idempotent across restarts.
  */
@@ -62,16 +171,31 @@ export const AskTask = defineTask<AskInput, AskState, null>({
 	initial: () => ({ phase: "deliver" }),
 	phases: {
 		deliver: async (task, runtime, context) => {
-			const { from, toConversation, message } = task.input;
+			const { from, to, toConversation, message } = task.input;
 			const target = (await runtime.conversation(toConversation, context))!;
+			// Portaria: em pausa, nada é entregue. O pedido vira registro de auditoria (sem turno,
+			// sem modelo) e o remetente é avisado — é a trava contra o reprocessamento de mensagens velhas.
+			const epoch = await runtime.snapshot(Epoch, toConversation, context);
+			if (epoch?.held) {
+				const report =
+					`[${to} está em pausa (época ${String(epoch.n)}, por ${String(epoch.by ?? "?")}): ${String(epoch.reason ?? "")} — pedido retido, nada entregue. Precisando dela, é team_resume.]`;
+				await runtime.commit(async (tx) => {
+					await target.admit(tx, {
+						type: "write",
+						entry: { kind: "team.hold-retained", data: { from, to, text: message } },
+					});
+					return { status: "running", checkpoint: { phase: "report", report } };
+				}, context);
+				return;
+			}
 			await runtime.commit(async (tx) => {
 				await target.admit(tx, {
 					type: "input",
 					content: `[pedido de ${from}] ${message}`,
 					entry: { kind: "team.request", data: { from, text: message } },
 					whenBusy: "followUp",
-					// Another agent's message: an abort of the receiver keeps it queued instead of dropping it.
-					onAbort: "keep",
+					// Sem onAbort: "keep": um abort (pausa, !stop) RETIRA o que estava enfileirado.
+					// Era daí que vinha o reprocessamento: fila mantida virava turnos respondendo o passado.
 					requestId: `ask:${task.id}`,
 					notify: { taskId: task.id, key: "answered" },
 				});
@@ -103,7 +227,6 @@ export const AskTask = defineTask<AskInput, AskState, null>({
 					content: `[resposta de ${to}] ${report}`,
 					entry: { kind: "team.report", data: { from: to, text: report } },
 					whenBusy: "followUp",
-					onAbort: "keep",
 					requestId: `ask-report:${task.id}`,
 				});
 				return { status: "terminal", outcome: { status: "completed", result: null } };
@@ -134,6 +257,12 @@ const askAgentTool = defineTool({
 		const toConversation = roster[to];
 		if (toConversation === undefined) return reply(`Agente desconhecida: ${to}. Equipe: ${Object.keys(roster).join(", ")}`, true);
 		if (to === from) return reply("Você não pode pedir a si mesma.", true);
+		// Portaria de resposta imediata: sem gastar tarefa — o modelo já fica sabendo e pode retomar.
+		const epoch = await api.snapshot(Epoch, toConversation, context);
+		if (epoch?.held)
+			return reply(
+				`**${to} está em pausa** (época ${String(epoch.n)}, por ${String(epoch.by ?? "?")}): ${String(epoch.reason ?? "")}. Se o trabalho deve voltar, use team_resume nela antes de pedir algo.`,
+			);
 		const taskId = await api.commit(async (tx) => {
 			// The receiver answers in the same channel the sender is working in.
 			const senderRoute = await tx.doc(Route, api.conversationId);
@@ -162,13 +291,24 @@ export const ReminderTask = defineTask<ReminderInput, { phase: "wait" } | { phas
 		wait: (task, runtime, context) => runtime.sleepUntil(task.input.at, { phase: "deliver" }, context),
 		deliver: async (task, runtime, context) => {
 			const agent = (await runtime.conversation(task.input.conversationId, context))!;
+			// Portaria: lembrete para agente em pausa não abre turno; fica só como registro de auditoria.
+			const epoch = await runtime.snapshot(Epoch, task.input.conversationId, context);
+			if (epoch?.held) {
+				await runtime.commit(async (tx) => {
+					await agent.admit(tx, {
+						type: "write",
+						entry: { kind: "team.hold-retained", data: { lembrete: true, text: task.input.message } },
+					});
+					return { status: "terminal", outcome: { status: "completed", result: null } };
+				}, context);
+				return;
+			}
 			await runtime.commit(async (tx) => {
 				await agent.admit(tx, {
 					type: "input",
 					content: `[lembrete agendado] ${task.input.message}`,
 					entry: { kind: "team.reminder", data: { text: task.input.message } },
 					whenBusy: "followUp",
-					onAbort: "keep",
 					requestId: `reminder:${task.id}`,
 				});
 				return { status: "terminal", outcome: { status: "completed", result: null } };
@@ -214,9 +354,82 @@ const scheduleTool = defineTool({
 	},
 });
 
+// ─── team_hold / team_resume: a época como trava ────────────────────────────
+
+const holdTool = defineTool({
+	name: "team_hold",
+	description:
+		"Coloca uma colega (ou o time inteiro) em pausa mecânica: incrementa a época, retira da fila dela tudo o que " +
+		"estava enfileirado, aborta o turno em andamento e retém pedidos novos (nada vira turno enquanto durar). Use " +
+		"quando o trabalho deve parar de vez — ex.: o dono (Ighor) pediu uma parada — ou quando ela entrou em repetição, " +
+		"reprocessando mensagens antigas. Enquanto estiver em pausa, pedidos a ela voltam como '[X está em pausa ...]'. " +
+		"Retome com team_resume.",
+	parameters: obj({
+		agent: str({ description: "Nome da agente (sechzehn, achtzehn, vierzehn, zwanzig) ou 'all' para o time inteiro" }),
+		reason: str({ description: "Motivo curto e claro; o dono pode cobrá-lo depois" }),
+	}),
+	replay: "unsafe",
+	execute: async (args, api, context) => {
+		const reply = (text: string, isError = false) => ({ output: [{ type: "text" as const, text }], isError });
+		const roster = (await api.snapshot(Roster, context))?.agents ?? {};
+		const from = Object.entries(roster).find(([, id]) => id === api.conversationId)?.[0] ?? "desconhecida";
+		const wanted = args.agent.trim().toLowerCase();
+		const targets = wanted === "all" ? Object.keys(roster) : [wanted];
+		if (targets.length === 0 || targets.some((name) => roster[name] === undefined))
+			return reply(`Agente desconhecida: ${wanted}. Equipe: ${Object.keys(roster).join(", ")}`, true);
+		const ids = [];
+		for (const name of targets) {
+			const input = { conversationId: roster[name]!, reason: args.reason.trim(), by: from };
+			ids.push(
+				String(
+					await api.commit(
+						(tx) => tx.createTask(HoldTask, input, { ownership: { kind: "conversation" }, background: true }),
+						context,
+					),
+				),
+			);
+		}
+		return reply(
+			`Pausa pedida para ${targets.join(", ")} (época incrementada; fila e turno ao vivo caem em seguida). Tarefas: ${ids.join(", ")}.`,
+		);
+	},
+});
+
+const resumeTool = defineTool({
+	name: "team_resume",
+	description:
+		"Retoma uma colega (ou o time inteiro) que está em pausa: incrementa a época e destrava a portaria. NÃO acorda " +
+		"ninguém: a colega fica ociosa até receber trabalho real; o que muda é que os pedidos novos voltam a ser entregues.",
+	parameters: obj({
+		agent: str({ description: "Nome da agente (sechzehn, achtzehn, vierzehn, zwanzig) ou 'all' para o time inteiro" }),
+		reason: str({ description: "Por que está retomando" }),
+	}),
+	replay: "unsafe",
+	execute: async (args, api, context) => {
+		const reply = (text: string, isError = false) => ({ output: [{ type: "text" as const, text }], isError });
+		const roster = (await api.snapshot(Roster, context))?.agents ?? {};
+		const from = Object.entries(roster).find(([, id]) => id === api.conversationId)?.[0] ?? "desconhecida";
+		const wanted = args.agent.trim().toLowerCase();
+		const targets = wanted === "all" ? Object.keys(roster) : [wanted];
+		if (targets.length === 0 || targets.some((name) => roster[name] === undefined))
+			return reply(`Agente desconhecida: ${wanted}. Equipe: ${Object.keys(roster).join(", ")}`, true);
+		const notes = [];
+		for (const name of targets) {
+			const toConversation = roster[name]!;
+			const before = await api.snapshot(Epoch, toConversation, context);
+			notes.push(`${name}: época ${String(before?.n ?? 0)} (${before?.held ? "em pausa" : "sem pausa"})`);
+			await api.commit(
+				async (tx) => bumpEpoch(tx, toConversation, { held: false, reason: args.reason.trim(), by: from, at: api.now() }),
+				context,
+			);
+		}
+		return reply(`Retomada (época incrementada, portaria destravada): ${notes.join(", ")}. Ninguém foi acordado.`);
+	},
+});
+
 export const TeamTools = defineExtension({
 	name: "team",
-	tasks: [AskTask, ReminderTask],
-	tools: [askAgentTool, scheduleTool],
+	tasks: [AskTask, HoldTask, ReminderTask],
+	tools: [askAgentTool, holdTool, resumeTool, scheduleTool],
 });
 

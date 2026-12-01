@@ -23,10 +23,10 @@ export { mcpToolNamesOf as mcpToolsOf, setMcpToolNames } from "./config/mcp.ts";
 
 /** Tool sets per agent. Names match the registered tools. */
 export const AGENT_TOOLS: Record<AgentName, readonly string[]> = {
-	sechzehn: ["read", "write", "fetch_url", "ask_agent", "schedule", "send_file", ...MEMORY_TOOLS],
-	achtzehn: ["read", "write", "edit", "bash", "fetch_url", "ask_agent", "schedule", "send_file", ...MEMORY_TOOLS],
-	vierzehn: ["read", "write", "edit", "bash", "ask_agent", "schedule", "send_file", ...MEMORY_TOOLS],
-	zwanzig: ["read", "write", "edit", "bash", "ask_agent", "schedule", "send_file", ...MEMORY_TOOLS],
+	sechzehn: ["read", "write", "fetch_url", "ask_agent", "team_hold", "team_resume", "schedule", "send_file", ...MEMORY_TOOLS],
+	achtzehn: ["read", "write", "edit", "bash", "fetch_url", "ask_agent", "team_hold", "team_resume", "schedule", "send_file", ...MEMORY_TOOLS],
+	vierzehn: ["read", "write", "edit", "bash", "ask_agent", "team_hold", "team_resume", "schedule", "send_file", ...MEMORY_TOOLS],
+	zwanzig: ["read", "write", "edit", "bash", "ask_agent", "team_hold", "team_resume", "schedule", "send_file", ...MEMORY_TOOLS],
 };
 
 function required(name: string): string {
