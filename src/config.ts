@@ -15,6 +15,12 @@ export function isAgentName(value: string): value is AgentName {
 /** Memory tools; dropped from every agent when DATABASE_URL is unset. */
 export const MEMORY_TOOLS = ["recall", "remember", "forget"] as const;
 
+/**
+ * MCP tools this agent may use, filled at boot from `config/mcp.local.json` + the servers' `tools/list`. Empty when no
+ * MCP server is configured, which keeps AGENT_TOOLS as the whole story in that case.
+ */
+export { mcpToolNamesOf as mcpToolsOf, setMcpToolNames } from "./config/mcp.ts";
+
 /** Tool sets per agent. Names match the registered tools. */
 export const AGENT_TOOLS: Record<AgentName, readonly string[]> = {
 	sechzehn: ["read", "write", "fetch_url", "ask_agent", "schedule", "send_file", ...MEMORY_TOOLS],

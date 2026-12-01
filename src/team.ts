@@ -15,7 +15,10 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { AGENT_NAMES, AGENT_TOOLS, MEMORY_TOOLS, type AgentConfig, type AgentName, config, loadAgent } from "./config.ts";
+import { AGENT_NAMES, AGENT_TOOLS, MEMORY_TOOLS, type AgentConfig, type AgentName, config, loadAgent, mcpToolsOf } from "./config.ts";
+import { discoverMcp } from "./mcp/client.ts";
+import { createMcpExtension, planMcpTools } from "./extensions/mcp.ts";
+import { loadMcpConfig, setMcpToolNames } from "./config/mcp.ts";
 import { assertModel, openModels } from "./models.ts";
 import { Roster, TeamTools } from "./extensions/team.ts";
 import { FileTools } from "./extensions/files.ts";
@@ -81,6 +84,21 @@ export async function openTeam(log: (line: string) => void = console.log): Promi
 		BudgetTools,
 		...(memory ? [createMemoryExtension(memory, log)] : []),
 	];
+	// MCP servers contribute tools to whoever `config/mcp.local.json` allows. No file = no discovery, no change.
+	const mcpConfig = loadMcpConfig(log);
+	if (mcpConfig.servers.length > 0) {
+		const discovered = await discoverMcp(mcpConfig, { agents: AGENT_NAMES, dataDir: config.dataDir, log });
+		const reserved = new Set(extensions.flatMap((extension) => (extension.tools ?? []).map((tool) => tool.name)));
+		const plan = planMcpTools(discovered, AGENT_NAMES, reserved, log);
+		if (plan.tools.length > 0) {
+			extensions.push(createMcpExtension(plan, log));
+			setMcpToolNames(plan.byAgent);
+			for (const [agent, names] of Object.entries(plan.byAgent)) {
+				const shown = names.slice(0, 4).join(", ") + (names.length > 4 ? ", …" : "");
+				log(`[mcp] ${agent}: ${names.length} tools (${shown})`);
+			}
+		} else log("[mcp] nenhuma tool exposta: seguindo sem MCP");
+	}
 	const settings: HarnessSettings = { ...baseSettings, extensions };
 	/**
 	 * Compaction keyed to a token budget instead of the model window: the library triggers at
@@ -128,7 +146,9 @@ export async function openTeam(log: (line: string) => void = console.log): Promi
 			log(`[team] ${agent.name}: nova conversa ${conversation.id}`);
 		}
 		// Applied on every start, so SOUL.md / .env edits take effect after a restart.
-		const wanted = AGENT_TOOLS[agent.name].filter((name) => memory || !(MEMORY_TOOLS as readonly string[]).includes(name));
+		const wanted = [...AGENT_TOOLS[agent.name], ...mcpToolsOf(agent.name)].filter(
+			(name) => memory || !(MEMORY_TOOLS as readonly string[]).includes(name),
+		);
 		const tools = wanted.map((name) => {
 			const tool = toolsByName.get(name);
 			if (!tool) throw new Error(`Tool desconhecida em AGENT_TOOLS.${agent.name}: ${name}`);

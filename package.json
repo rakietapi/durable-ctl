@@ -20,7 +20,8 @@
     "guard-smoke": "node src/cli/guard-smoke.ts",
     "usage": "node src/cli/usage-report.ts",
     "context-smoke": "node src/cli/context-smoke.ts",
-    "turns-smoke": "node src/cli/turns-smoke.ts"
+    "turns-smoke": "node src/cli/turns-smoke.ts",
+    "mcp-smoke": "node src/cli/mcp-smoke.ts"
   },
   "keywords": [],
   "author": "",
@@ -32,6 +33,7 @@
     "@earendil-works/pi-codemode": "^1.7.0",
     "@earendil-works/pi-durable": "^1.7.0",
     "@earendil-works/pi-schema": "^1.7.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "discord.js": "^14.28.1",
     "dotenv": "^18.0.10",
     "pg": "^8.23.1"
