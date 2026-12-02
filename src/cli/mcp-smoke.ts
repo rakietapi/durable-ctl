@@ -2,9 +2,9 @@
 //
 // Run with `npm run mcp-smoke`. It exercises the catalog + per-agent bindings (config/agents.local.json), discovery
 // (+cache fallback), per-agent curation, tool naming, timeout, truncation, the guard on foreign output, auth:"none"
-// servers and the "never log a token" rule.
+// servers, fixed-header credentials (Basic + device id) and the "never log a secret" rule.
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, type Server as HttpServer } from "node:http";
+import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -91,10 +91,8 @@ function fakeMcp(calls: Record<string, number>, tools: typeof TOOLS): Server {
 	return mcp;
 }
 
-/** Tools per credential: TOKEN → TOOLS, TOKEN_B → SCOPED. With `open: true`, a missing credential also answers
- * (auth:"none" servers). */
-async function startFakeServer(options: { open?: boolean } = {}): Promise<{ server: HttpServer; url: string; calls: Record<string, number> }> {
-	const calls: Record<string, number> = {};
+/** Streamable HTTP plumbing shared by the fake servers: authorize the request, then hand the body to an MCP server. */
+async function listenFake(authorize: (req: IncomingMessage) => typeof TOOLS | undefined, calls: Record<string, number>): Promise<{ server: HttpServer; url: string }> {
 	const server = createServer((req, res) => {
 		res.on("error", () => {});
 		void (async () => {
@@ -102,8 +100,7 @@ async function startFakeServer(options: { open?: boolean } = {}): Promise<{ serv
 				res.writeHead(405).end();
 				return;
 			}
-			const seen = req.headers.authorization?.replace(/^Bearer /, "");
-			const tools = seen === TOKEN ? TOOLS : seen === TOKEN_B ? SCOPED : options.open && seen === undefined ? TOOLS : undefined;
+			const tools = authorize(req);
 			if (!tools) {
 				res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
 				return;
@@ -126,7 +123,39 @@ async function startFakeServer(options: { open?: boolean } = {}): Promise<{ serv
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	const address = server.address();
 	const port = typeof address === "object" && address ? address.port : 0;
-	return { server, url: `http://127.0.0.1:${port}/mcp`, calls };
+	return { server, url: `http://127.0.0.1:${port}/mcp` };
+}
+
+/** Tools per credential: TOKEN → TOOLS, TOKEN_B → SCOPED. With `open: true`, a missing credential also answers
+ * (auth:"none" servers). */
+async function startFakeServer(options: { open?: boolean } = {}): Promise<{ server: HttpServer; url: string; calls: Record<string, number> }> {
+	const calls: Record<string, number> = {};
+	const authorize = (req: IncomingMessage) => {
+		const seen = req.headers.authorization?.replace(/^Bearer /, "");
+		return seen === TOKEN ? TOOLS : seen === TOKEN_B ? SCOPED : options.open && seen === undefined ? TOOLS : undefined;
+	};
+	const listening = await listenFake(authorize, calls);
+	return { ...listening, calls };
+}
+
+/** A gateway whose credential is a fixed header, not a bearer token: `Authorization: Basic …` + `X-Device-Id`, one device
+ * per profile. This is what `auth: "none"` + `headers` exists for, and the daemon must never add a Bearer on top. */
+async function startHeaderServer(expected: { authorization: string; device: string }): Promise<{
+	server: HttpServer;
+	url: string;
+	calls: Record<string, number>;
+	seen: string[];
+}> {
+	const calls: Record<string, number> = {};
+	const seen: string[] = [];
+	const authorize = (req: IncomingMessage) => {
+		const authorization = String(req.headers.authorization ?? "");
+		const device = String(req.headers["x-device-id"] ?? "");
+		seen.push(`${authorization} | ${device}`);
+		return authorization === expected.authorization && device === expected.device ? TOOLS : undefined;
+	};
+	const listening = await listenFake(authorize, calls);
+	return { ...listening, calls, seen };
 }
 
 /**
@@ -206,7 +235,6 @@ function bindingsFrom(
 	writeFileSync(file, JSON.stringify({ agents }));
 	process.env.AGENTS_CONFIG = file;
 	const agentsFile = loadAgentsFile(log);
-	console.log("DEBUG file", JSON.stringify(agentsFile));
 	const cfg = loadMcpConfig(log);
 	return loadAgentMcpBindings(cfg.servers, agentsFile, AGENTS, log);
 }
@@ -222,7 +250,10 @@ async function main(): Promise<void> {
 	delete process.env.MCP_SMOKE_MISSING;
 
 	const configFile = join(dir, "mcp.json");
-	writeFileSync(configFile, JSON.stringify({ servers: { fake: { url: fake.url, timeoutMs: 1_000, maxResultChars: 200 } } }));
+	writeFileSync(
+		configFile,
+		JSON.stringify({ servers: { fake: { url: fake.url, timeoutMs: 1_000, maxResultChars: 200, description: "server de teste do smoke" } } }),
+	);
 	process.env.MCP_CONFIG = configFile;
 
 	// 1. Absent config → no MCP.
@@ -259,14 +290,106 @@ async function main(): Promise<void> {
 		delta: { mcps: { fake: { token: "env:MCP_SMOKE_MISSING" } } },
 	});
 	const betaBinding = bindings.beta?.fake;
-	console.log("DEBUG bindings", JSON.stringify(Object.fromEntries(Object.entries(bindings as never).map(([a, v]) => [a, Object.keys(v as never)]))));
-	console.log("DEBUG beta", JSON.stringify(betaBinding));
-	console.log("DEBUG logs", logs.join(" | "));
 	check("binding: token via env:VAR resolvido", betaBinding?.access.token === TOKEN);
 	check("binding: env ausente vira sem credencial", bindings.delta!.fake!.access.token === undefined);
 	check("binding: agente não declarado não tem binding", bindings.alpha === undefined);
 	const deltaLogs = logs.filter((line) => line.includes("delta"));
 	check("binding: sem credencial loga e segue", deltaLogs.some((line) => line.includes("delta/fake") && line.includes("sem credencial")), deltaLogs.join(" | "));
+
+	// 3b. Catálogo: `headers` como credencial fixa, `description`, e chave desconhecida (o campo que outro harness usa).
+	const DEVICE = "device-9929-smoke";
+	// A variável guarda só o base64: o header é montado pelo catálogo (`Basic ${VAR}`), que é o uso real. Referência
+	// sozinha (`${VAR}`) e embutida têm de resolver as duas — a forma embutida já passou batido uma vez.
+	const BASIC_B64 = Buffer.from("dono:segredo-do-gateway").toString("base64");
+	const BASIC = `Basic ${BASIC_B64}`;
+	process.env.MCP_SMOKE_BASIC = BASIC_B64;
+	process.env.MCP_SMOKE_DEVICE = DEVICE;
+	delete process.env.MCP_SMOKE_ABSENT;
+
+	const headerCatalog = join(dir, "mcp-headers.json");
+	writeFileSync(
+		headerCatalog,
+		JSON.stringify({
+			servers: {
+				wa: {
+					url: fake.url,
+					prefix: "wa",
+					auth: "none",
+					description: '  WhatsApp "trabalho"\n do dono  ',
+					headers: { Authorization: "Basic ${MCP_SMOKE_BASIC}", "X-Device-Id": "env:MCP_SMOKE_DEVICE" },
+					// Campo de outro harness: o loader não conhece, então tem de avisar em vez de ignorar em silêncio.
+					exposure: "codemode",
+				},
+			},
+			$bindings: { "agents.local.json": { beta: { mcps: { wa: { include: ["echo"] } } } } },
+		}),
+	);
+	process.env.MCP_CONFIG = headerCatalog;
+	const headerLogs: string[] = [];
+	const headerCfg = loadMcpConfig((line) => headerLogs.push(line));
+	const wa = headerCfg.servers[0];
+	check("catálogo: description normalizada em uma linha", wa?.description === 'WhatsApp "trabalho" do dono', String(wa?.description));
+	check(
+		"catálogo: headers resolvem ${VAR} e env:VAR",
+		wa?.headers.Authorization === BASIC && wa?.headers["X-Device-Id"] === DEVICE,
+		JSON.stringify(wa?.headers),
+	);
+	check(
+		"catálogo: campo desconhecido avisa e não derruba o boot",
+		wa !== undefined && headerLogs.some((line) => line.includes('campo "exposure" ignorado') && line.includes("mcp.example.json")),
+		headerLogs.join(" | "),
+	);
+	check("catálogo: documentação em chave $ não vira aviso", !headerLogs.some((line) => line.includes("$bindings")), headerLogs.join(" | "));
+	// Duas agentes pedindo devices diferentes no MESMO server: a conexão é por server, então isso é erro de boot.
+	let divergence = "";
+	try {
+		bindingsFrom(dir, "divergent", {
+			beta: { mcps: { wa: { headers: { "X-Device-Id": "device-beta" } } } },
+			gamma: { mcps: { wa: { headers: { "X-Device-Id": "device-gamma" } } } },
+		});
+	} catch (error) {
+		divergence = error instanceof Error ? error.message : String(error);
+	}
+	check(
+		"headers: device diferente por agente no mesmo server é erro de boot (um server por device)",
+		divergence.includes('transporte diferente para o server MCP "wa"') && divergence.includes("wa9929, wa2801"),
+		divergence,
+	);
+	// Catálogo com credencial fixa + binding que pede bearer: o token sobrescreveria o header do catálogo.
+	let flippedAuth = "";
+	try {
+		bindingsFrom(dir, "flipped-auth", { beta: { mcps: { wa: { auth: "bearer", token: "env:MCP_SMOKE_TOKEN" } } } });
+	} catch (error) {
+		flippedAuth = error instanceof Error ? error.message : String(error);
+	}
+	check("headers: binding que vira bearer sob Authorization do catálogo falha no boot", flippedAuth.includes("sobrescreveria o header"), flippedAuth);
+
+	const catalogError = (name: string, servers: unknown): string => {
+		const file = join(dir, `${name}.json`);
+		writeFileSync(file, JSON.stringify({ servers }));
+		process.env.MCP_CONFIG = file;
+		try {
+			loadMcpConfig(log);
+			return "";
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	};
+	const bearerAuthorization = catalogError("mcp-bearer-authorization", { wa: { url: fake.url, headers: { Authorization: "Basic eA==" } } });
+	check(
+		'headers: Authorization com auth "bearer" falha no boot e ensina o "none"',
+		bearerAuthorization.includes('auth: "none"') && bearerAuthorization.includes("token do agente"),
+		bearerAuthorization,
+	);
+	const absentVar = catalogError("mcp-absent-var", { wa: { url: fake.url, auth: "none", headers: { "X-Device-Id": "${MCP_SMOKE_ABSENT}" } } });
+	check(
+		"headers: var ausente falha no boot citando a variável (nunca o valor)",
+		absentVar.includes("${MCP_SMOKE_ABSENT}") && absentVar.includes("não resolveu"),
+		absentVar,
+	);
+	const reservedHeader = catalogError("mcp-reserved-header", { wa: { url: fake.url, headers: { Accept: "text/plain" } } });
+	check("headers: header do transporte é recusado", reservedHeader.includes("transporte"), reservedHeader);
+	process.env.MCP_CONFIG = configFile;
 
 	// 4. Discovery over real HTTP + Bearer.
 	const cfg = loadMcpConfig(log);
@@ -385,6 +508,12 @@ async function main(): Promise<void> {
 		execute: (args: Record<string, unknown>, api: unknown, context: unknown) => Promise<{ output: { text: string }[]; isError?: boolean }>;
 	};
 	const api = { conversationId: "c-gamma", snapshot: async () => ({ agents: { beta: "c-beta", gamma: "c-gamma" } }) };
+	const echoTool = (extension.tools ?? []).find((entry) => entry.name === "fake_echo") as { description?: string } | undefined;
+	check(
+		"descrição: o catálogo descreve o server dentro de toda tool dele",
+		echoTool?.description?.includes('ferramenta externa do servidor MCP "fake": server de teste do smoke') === true,
+		String(echoTool?.description),
+	);
 	const call = async (name: string, args: Record<string, unknown> = {}, caller = "c-gamma") => {
 		const tool = (extension.tools ?? []).find((entry) => entry.name === name) as Callable | undefined;
 		if (!tool) throw new Error(`tool ${name} não registrada`);
@@ -527,14 +656,15 @@ async function main(): Promise<void> {
 
 	// Same dataDir, both keys now invalid: each agent gets its OWN cached list back (restart simulation).
 	process.env.MCP_SMOKE_BAD = "chave-invalida-0000";
+	// `useCacheWhenDown` is transport: it lives in the catalog, and the binding is built AFTER the catalog it binds
+	// (`loadAgentMcpBindings` merges the catalog into the binding, so order matters here).
+	const restartCatalog = join(dir, "mcp-restart.json");
+	writeFileSync(restartCatalog, JSON.stringify({ servers: { fake: { url: fake.url, timeoutMs: 1_000, useCacheWhenDown: true } } }));
+	process.env.MCP_CONFIG = restartCatalog;
 	const bindingsRestart = bindingsFrom(dir, "restart", {
 		beta: { mcps: { fake: { token: "env:MCP_SMOKE_BAD" } } },
 		gamma: { mcps: { fake: { token: "env:MCP_SMOKE_BAD" } } },
 	});
-	// useCacheWhenDown is transport: put it in the catalog instead.
-	const restartCatalog = join(dir, "mcp-restart.json");
-	writeFileSync(restartCatalog, JSON.stringify({ servers: { fake: { url: fake.url, timeoutMs: 1_000, useCacheWhenDown: true } } }));
-	process.env.MCP_CONFIG = restartCatalog;
 	const restarted = await discoverMcp(loadMcpConfig(log).servers, { agents: AGENTS, bindings: bindingsRestart, dataDir, log });
 	const restartOf = (agent: string) => restarted.servers[0]?.agents.find((scope) => scope.agent === agent) ?? undefined;
 	const restartNames = (agent: string) => (restartOf(agent)?.tools ?? []).map((tool) => tool.name);
@@ -674,6 +804,86 @@ async function main(): Promise<void> {
 	}
 	check("inline sem url e sem catálogo: erro no boot", inlineError.includes("someServer") && inlineError.includes("url"), inlineError);
 
+	// 9b. auth:"none" + headers: credencial fixa (Basic + device id), sem Bearer injetado em cima.
+	const device = await startHeaderServer({ authorization: BASIC, device: DEVICE });
+	const deviceCatalog = join(dir, "mcp-device.json");
+	writeFileSync(
+		deviceCatalog,
+		JSON.stringify({
+			servers: {
+				device: {
+					url: device.url,
+					prefix: "device",
+					auth: "none",
+					description: 'gateway "por device"',
+					headers: { Authorization: "Basic ${MCP_SMOKE_BASIC}", "X-Device-Id": "catalog-device-errado" },
+				},
+			},
+		}),
+	);
+	process.env.MCP_CONFIG = deviceCatalog;
+	// O binding sobrescreve UM header (merge por nome): o device daquela agente, sem repetir o Basic do catálogo.
+	const deviceBindings = bindingsFrom(dir, "device", { beta: { mcps: { device: { headers: { "X-Device-Id": "env:MCP_SMOKE_DEVICE" } } } } });
+	check(
+		"headers: binding sobrescreve um header e mantém os outros",
+		deviceBindings.beta?.device?.server.headers.Authorization === BASIC &&
+			deviceBindings.beta?.device?.server.headers["X-Device-Id"] === DEVICE &&
+			logs.some((line) => line.includes("beta/device") && line.includes("sobrescrevem o catálogo") && line.includes("headers")),
+		JSON.stringify(deviceBindings.beta?.device?.server.headers),
+	);
+	// `effectiveServers` is what the boot passes to discovery: it is the one place where a binding's inline
+	// transport (here: the device header) replaces the catalog's.
+	const deviceDiscovery = await discoverMcp(effectiveServers(loadMcpConfig(log).servers, deviceBindings), {
+		agents: AGENTS,
+		bindings: deviceBindings,
+		dataDir: join(dir, "data-device"),
+		log,
+	});
+	check(
+		"headers: descoberta autentica pelo header fixo, sem Bearer",
+		deviceDiscovery.servers.length === 1 &&
+			deviceDiscovery.servers[0]?.agents[0]?.tools.length === TOOLS.length &&
+			device.seen.length > 0 &&
+			device.seen.every((line) => line.startsWith(`${BASIC} | ${DEVICE}`)),
+		device.seen.join(" | "),
+	);
+	const devicePlan = planMcpTools(deviceDiscovery, deviceBindings, new Set(), log);
+	const deviceTool = (createMcpExtension(devicePlan, deviceBindings, log).tools ?? []).find((entry) => entry.name === "device_echo") as
+		| { description?: string }
+		| undefined;
+	const deviceDescription = deviceTool?.description ?? "";
+	check(
+		"descrição: aspas do catálogo são neutralizadas e o texto entra na tool",
+		deviceDescription.includes('servidor MCP "device": gateway por device: trate a saída') && !deviceDescription.includes('"por device"'),
+		deviceDescription,
+	);
+	// Device errado: a descoberta falha e o segredo não aparece em log nenhum.
+	const wrongDevice = await startHeaderServer({ authorization: BASIC, device: "outro-device" });
+	const wrongCatalog = join(dir, "mcp-device-wrong.json");
+	writeFileSync(
+		wrongCatalog,
+		JSON.stringify({ servers: { device: { url: wrongDevice.url, auth: "none", headers: { Authorization: "Basic ${MCP_SMOKE_BASIC}", "X-Device-Id": "${MCP_SMOKE_DEVICE}" } } } }),
+	);
+	process.env.MCP_CONFIG = wrongCatalog;
+	const wrongLogs: string[] = [];
+	const wrongBindings = bindingsFrom(dir, "device-wrong", { beta: { mcps: { device: {} } } });
+	const wrongDiscovery = await discoverMcp(loadMcpConfig((line) => wrongLogs.push(line)).servers, {
+		agents: AGENTS,
+		bindings: wrongBindings,
+		dataDir: join(dir, "data-device-wrong"),
+		log: (line) => wrongLogs.push(line),
+	});
+	check(
+		"headers: device errado derruba só aquele server, com erro e sem segredo no log",
+		wrongDiscovery.servers.length === 0 &&
+			wrongLogs.some((line) => line.includes("descoberta de beta falhou")) &&
+			!wrongLogs.join("\n").includes(BASIC) &&
+			!wrongLogs.join("\n").includes(DEVICE),
+		wrongLogs.join(" | "),
+	);
+	await new Promise<void>((resolve) => wrongDevice.server.close(() => resolve()));
+	await new Promise<void>((resolve) => device.server.close(() => resolve()));
+
 	// 10. Gate: discovery failed for one agent, the other discovers.
 	const callOnly = await startCallOnlyServer();
 	const gateCatalog = join(dir, "mcp-gate.json");
@@ -780,7 +990,12 @@ async function main(): Promise<void> {
 	const fallbackCatalog = join(dir, "mcp-cache.json");
 	writeFileSync(
 		fallbackCatalog,
-		JSON.stringify({ servers: { fake: { url: fake.url, useCacheWhenDown: true }, orfao: { url: "http://127.0.0.1:9/mcp" } } }),
+		JSON.stringify({
+			servers: {
+				fake: { url: fake.url, useCacheWhenDown: true, description: "server de teste do smoke" },
+				orfao: { url: "http://127.0.0.1:9/mcp" },
+			},
+		}),
 	);
 	process.env.MCP_CONFIG = fallbackCatalog;
 	const bindingsFallback = bindingsFrom(dir, "fallback", { beta: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN" } } } });
@@ -801,12 +1016,25 @@ async function main(): Promise<void> {
 	const cacheExecPlan = planMcpTools(cached, bindingsFallback, new Set(), log);
 	const cacheExecExtension = createMcpExtension(cacheExecPlan, bindingsFallback, log);
 	const cacheExecTool = (cacheExecExtension.tools ?? []).find((entry) => entry.name === exposedName("fake", "echo")) as Callable | undefined;
+	check(
+		"descrição: o catálogo descreve também a tool servida do cache",
+		((cacheExecTool as { description?: string } | undefined)?.description ?? "").includes('"fake": server de teste do smoke') === true,
+		String((cacheExecTool as { description?: string } | undefined)?.description),
+	);
 	const cacheExecOut = cacheExecTool ? await cacheExecTool.execute({}, { ...api, conversationId: "c-beta" }, BACKGROUND_CONTEXT) : undefined;
 	const cacheExecText = cacheExecOut?.output.map((item) => item.text).join("\n") ?? "";
 	check(
 		"cache: tool do cache continua executável (falha de rede, não de escopo)",
 		cacheExecOut?.isError === true && cacheExecText.includes("Falha em fake/echo") && !cacheExecText.includes("não está habilitada"),
 		cacheExecText.slice(0, 120),
+	);
+	check(
+		"headers: segredo de header nunca vai para log nem para o cache",
+		!logs.join("\n").includes(BASIC) &&
+			!logs.join("\n").includes(DEVICE) &&
+			!readFileSync(join(dataDir, "mcp-tools.json"), "utf8").includes(DEVICE) &&
+			!readFileSync(join(dir, "data-device", "mcp-tools.json"), "utf8").includes(DEVICE),
+		logs.filter((line) => line.includes(DEVICE) || line.includes(BASIC)).join(" | "),
 	);
 
 	await new Promise<void>((resolve) => openFake.server.close(() => resolve()));

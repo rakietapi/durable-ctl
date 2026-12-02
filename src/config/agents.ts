@@ -96,13 +96,18 @@ export type AgentMcpSettings = {
 	token?: string;
 	include: string[];
 	exclude: string[];
-	/** Inline transport (only used when the server is not in the catalog). */
+	/** Inline transport (only used when the server is not in the catalog, or to override it). */
 	url?: string;
 	prefix?: string;
 	timeoutMs?: number;
 	maxResultChars?: number;
 	useCacheWhenDown?: boolean;
 	auth?: "none" | "bearer";
+	/** Extra headers of THIS agent, merged over the catalog's. Values may be `env:VAR`/`${VAR}`; resolved in
+	 * `config/mcp.ts`, where the server's `auth` is known. */
+	headers?: Record<string, string>;
+	/** Inline description, for a server that is not in the catalog. */
+	description?: string;
 };
 
 export type AgentSettings = {
@@ -157,10 +162,36 @@ function parseGuard(raw: unknown, where: string): AgentGuardConfig {
 	};
 }
 
-function parseMcpSettings(raw: unknown, where: string): AgentMcpSettings {
+/** Keys a binding may declare. `include`/`exclude` are the durable-ctl form of per-agent curation; fields from other
+ * harnesses (`exposure`, `toolExposure`) are ignored by the parser, so they are reported instead of dropped in silence. */
+const BINDING_KEYS = new Set([
+	"token",
+	"include",
+	"exclude",
+	"url",
+	"prefix",
+	"timeoutMs",
+	"maxResultChars",
+	"useCacheWhenDown",
+	"auth",
+	"headers",
+	"description",
+]);
+
+function parseMcpSettings(raw: unknown, where: string, log: (line: string) => void): AgentMcpSettings {
 	const entry = objectOf(raw, where);
+	for (const key of Object.keys(entry)) {
+		if (BINDING_KEYS.has(key) || key.startsWith("$")) continue;
+		log(`[mcp] ${where}: campo "${key}" ignorado (não existe no binding; veja config/agents.example.json)`);
+	}
 	const auth = optionalString(entry.auth, `${where}.auth`);
 	if (auth !== undefined && auth !== "none" && auth !== "bearer") throw new Error(`${where}.auth deve ser "none" ou "bearer"`);
+	const headersRaw = objectOf(entry.headers, `${where}.headers`);
+	const headers: Record<string, string> = {};
+	for (const [header, value] of Object.entries(headersRaw)) {
+		const declared = optionalString(value, `${where}.headers.${header}`);
+		if (declared !== undefined) headers[header] = declared;
+	}
 	return {
 		token: resolveSecret(entry.token, `${where}.token`),
 		include: stringList(entry.include, `${where}.include`),
@@ -171,6 +202,8 @@ function parseMcpSettings(raw: unknown, where: string): AgentMcpSettings {
 		...(entry.maxResultChars === undefined ? {} : { maxResultChars: positiveInt(entry.maxResultChars, `${where}.maxResultChars`, 8_000) }),
 		...(entry.useCacheWhenDown === undefined ? {} : { useCacheWhenDown: entry.useCacheWhenDown === true }),
 		...(auth ? { auth } : {}),
+		...(Object.keys(headers).length > 0 ? { headers } : {}),
+		...(optionalString(entry.description, `${where}.description`) ? { description: optionalString(entry.description, `${where}.description`) } : {}),
 	};
 }
 
@@ -216,7 +249,7 @@ export function loadAgentsFile(log: (line: string) => void = console.warn): Agen
 			mcps: (() => {
 				const mcps = objectOf(entry.mcps, `${where}.mcps`);
 				const parsedMcps: Record<string, AgentMcpSettings> = {};
-				for (const [server, binding] of Object.entries(mcps)) parsedMcps[server] = parseMcpSettings(binding, `${where}.mcps.${server}`);
+				for (const [server, binding] of Object.entries(mcps)) parsedMcps[server] = parseMcpSettings(binding, `${where}.mcps.${server}`, log);
 				return parsedMcps;
 			})(),
 		};

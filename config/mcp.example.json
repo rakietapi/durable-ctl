@@ -1,11 +1,99 @@
 {
+	"$comment": [
+		"Modelo do catálogo MCP (Streamable HTTP). Copie o que precisar para config/mcp.local.json.",
+		"Aqui mora SÓ o transporte: url, prefix, timeoutMs, maxResultChars, useCacheWhenDown, auth, headers, description.",
+		"Quem acessa o quê (token + include/exclude) vai em config/agents.local.json — ver a chave $bindings no fim.",
+		"Chaves começando com $ são documentação: o loader ignora em silêncio; qualquer outra chave desconhecida gera aviso no boot.",
+		"auth: \"bearer\" (padrão) = o daemon injeta Authorization: Bearer <token do agente>. auth: \"none\" = o daemon não injeta nada, e a credencial pode vir de headers."
+	],
 	"servers": {
-		"exemplo": {
+		"mail": {
 			"url": "http://127.0.0.1:8080/mcp",
-			"prefix": "exemplo",
+			"prefix": "mail",
+			"description": "Caixa de e-mail do dono: listar, ler, marcar e enviar mensagens.",
 			"timeoutMs": 30000,
 			"maxResultChars": 8000,
 			"useCacheWhenDown": true
+		},
+		"github": {
+			"url": "https://api.githubcopilot.com/mcp/",
+			"prefix": "gh",
+			"description": "Repositórios, issues e pull requests.",
+			"timeoutMs": 45000,
+			"maxResultChars": 12000
+		},
+		"docs-interno": {
+			"url": "http://127.0.0.1:9090/mcp",
+			"prefix": "docs",
+			"description": "Wiki interna: busca e leitura de páginas de documentação.",
+			"auth": "none",
+			"timeoutMs": 10000,
+			"useCacheWhenDown": true
+		},
+		"metrics": {
+			"url": "https://metrics.exemplo.com/mcp",
+			"prefix": "metrics",
+			"description": "Séries temporais e dashboards, somente leitura.",
+			"auth": "none",
+			"headers": {
+				"Authorization": "Bearer ${METRICS_API_KEY}",
+				"X-Tenant": "env:METRICS_TENANT"
+			},
+			"timeoutMs": 20000,
+			"maxResultChars": 6000
+		},
+		"gateway-device": {
+			"url": "http://127.0.0.1:8081/mcp",
+			"prefix": "gw",
+			"description": "Gateway que identifica o perfil pelo device, não por bearer token.",
+			"auth": "none",
+			"headers": {
+				"Authorization": "Basic ${GATEWAY_BASIC}",
+				"X-Device-Id": "${GATEWAY_DEVICE}"
+			},
+			"timeoutMs": 30000
+		}
+	},
+	"$bindings": {
+		"$como": "Cole o conteúdo de `agents` abaixo dentro de config/agents.local.json (com seus agentes). Token e escopo são do agente: o catálogo não sabe quem acessa, e um server sem binding não expõe nada.",
+		"$regras": [
+			"include vazio = todas as tools descobertas; include não vazio = só o que casar; exclude sempre ganha.",
+			"Padrões aceitam * e ?; valem o nome cru do server (send_message) ou o exposto (mail_send_message).",
+			"include/exclude que não casam com tool nenhuma geram warning no boot; exclude com typo (distância ≤ 2) fecha o escopo daquele server para aquela agente.",
+			"headers no binding sobrescrevem/agregam header por nome, e é assim que se dá um device por agente — mas o daemon abre UMA conexão por server, então dois agentes não podem pedir transporte diferente para o mesmo server: crie dois servers no catálogo (ex.: whatsapp-9929, whatsapp-2801).",
+			"useCacheWhenDown, url, auth e prefix também são transporte: se precisar divergir, o caminho é outro server no catálogo, não outro binding."
+		],
+		"agents": {
+			"researcher": {
+				"mcps": {
+					"mail": {
+						"token": "${MCP_MAIL_TOKEN_RESEARCHER}",
+						"include": ["list_messages", "read_message", "get_attachment"],
+						"exclude": ["send_message", "reply_message"]
+					},
+					"docs-interno": { "include": ["search_pages", "get_page"] }
+				}
+			},
+			"coder": {
+				"mcps": {
+					"github": {
+						"token": "env:MCP_GITHUB_TOKEN_CODER",
+						"include": ["list_*", "get_*", "create_pull_request"],
+						"exclude": ["delete_*"]
+					},
+					"gateway-device": {
+						"include": ["*"],
+						"exclude": ["logout"],
+						"headers": { "X-Device-Id": "${GATEWAY_DEVICE_CODER}" }
+					}
+				}
+			},
+			"reviewer": {
+				"mcps": {
+					"metrics": { "include": ["query_*", "list_*"] },
+					"docs-interno": { "include": ["get_page"], "exclude": ["write_page"] }
+				}
+			}
 		}
 	}
 }
