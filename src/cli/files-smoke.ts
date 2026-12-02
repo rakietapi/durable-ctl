@@ -1,4 +1,4 @@
-// npm run files-smoke: vierzehn writes a report in its scratchpad and sends it with send_file; checks the outbox entry.
+// npm run files-smoke: an agent writes a report in its scratchpad and sends it with send_file; checks the outbox entry.
 import { copyFileSync, existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +12,10 @@ const { BACKGROUND_CONTEXT: context } = await import("@earendil-works/chord/cont
 const { openTeam } = await import("../team.ts");
 const { TEST_HEADER } = await import("./fixtures.ts");
 const team = await openTeam();
-const vierzehn = team.agents.get("vierzehn")!.conversation;
+const [firstName] = [...team.agents.keys()];
+const agent = team.agents.get(firstName!)!.conversation;
 
-const submission = await vierzehn.submit(
+const submission = await agent.submit(
 	{
 		type: "input",
 		content:
@@ -25,7 +26,7 @@ const submission = await vierzehn.submit(
 );
 const settled = await submission.wait(context);
 console.log("status:", settled.status);
-const page = await vierzehn.entries({ order: "ascending" }, 100, undefined, context);
+const page = await agent.entries({ order: "ascending" }, 100, undefined, context);
 for (const entry of page.items) {
 	const m = entry.model?.[0];
 	if (!m || m.role === "system") continue;

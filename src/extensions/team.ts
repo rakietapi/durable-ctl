@@ -10,6 +10,7 @@ import {
 	defineExtension,
 	defineTask,
 	defineTool,
+	type Extension,
 	SubmissionSettled,
 	type TaskId,
 	type Tx,
@@ -45,7 +46,7 @@ export const Route = defineDoc<{ channelId?: string; replyTo?: string }>({
  * incrementa e trava, a retoma incrementa e destrava. Sobrevive a restart, compaction e crash —
  * é o relógio lógico que separa "antes" de "depois" de uma ordem de parar. Entregas consultam o
  * estado: em pausa, pedidos de colegas e lembretes são RETIDOS (registro de auditoria, sem turno,
- * sem modelo) e os remetentes são avisados. O dono (Ighor) nunca é travado pelo fence.
+ * sem modelo) e os remetentes são avisados. O dono nunca é travado pelo fence.
  */
 export const Epoch = defineDoc<{ n: number; held: boolean; reason?: string; by?: string; at?: number }>({
 	kind: "team.epoch",
@@ -237,14 +238,17 @@ export const AskTask = defineTask<AskInput, AskState, null>({
 		runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
-const askAgentTool = defineTool({
+/** Team tools with a dynamic roster: the descriptions name the agents that exist in this run, so the prompt never
+ * points at an agent that is not there. The runtime still validates against the roster. */
+const askAgentTool = (names: string) =>
+	defineTool({
 	name: "ask_agent",
 	description:
-		"Envia um pedido a outra agente da equipe (sechzehn, achtzehn, vierzehn, zwanzig). Não espera: a resposta " +
+		`Envia um pedido a outra agente da equipe (${names}). Não espera: a resposta ` +
 		"chega depois como uma nova mensagem '[resposta de <nome>] ...'. A colega não vê sua conversa: inclua todo o " +
 		"contexto necessário (objetivo, arquivos, critérios de aceite).",
 	parameters: obj({
-		agent: str({ description: "Nome da agente: sechzehn, achtzehn, vierzehn ou zwanzig" }),
+		agent: str({ description: `Nome da agente: ${names}` }),
 		message: str({ description: "Pedido completo e autossuficiente" }),
 	}),
 	// Re-running after a crash could deliver twice; the model sees the interruption instead.
@@ -329,7 +333,8 @@ function parseWhen(when: string, now: number): number | undefined {
 	return Number.isNaN(absolute) ? undefined : absolute;
 }
 
-const scheduleTool = defineTool({
+const scheduleTool = () =>
+	defineTool({
 	name: "schedule",
 	description:
 		"Agenda uma mensagem para você mesma no futuro, para retomar um trabalho (checar CI, revisar algo, " +
@@ -356,16 +361,17 @@ const scheduleTool = defineTool({
 
 // ─── team_hold / team_resume: a época como trava ────────────────────────────
 
-const holdTool = defineTool({
+const holdTool = (names: string) =>
+	defineTool({
 	name: "team_hold",
 	description:
 		"Coloca uma colega (ou o time inteiro) em pausa mecânica: incrementa a época, retira da fila dela tudo o que " +
 		"estava enfileirado, aborta o turno em andamento e retém pedidos novos (nada vira turno enquanto durar). Use " +
-		"quando o trabalho deve parar de vez — ex.: o dono (Ighor) pediu uma parada — ou quando ela entrou em repetição, " +
+		"quando o trabalho deve parar de vez — ex.: o dono pediu uma parada — ou quando ela entrou em repetição, " +
 		"reprocessando mensagens antigas. Enquanto estiver em pausa, pedidos a ela voltam como '[X está em pausa ...]'. " +
 		"Retome com team_resume.",
 	parameters: obj({
-		agent: str({ description: "Nome da agente (sechzehn, achtzehn, vierzehn, zwanzig) ou 'all' para o time inteiro" }),
+		agent: str({ description: `Nome da agente (${names}) ou 'all' para o time inteiro` }),
 		reason: str({ description: "Motivo curto e claro; o dono pode cobrá-lo depois" }),
 	}),
 	replay: "unsafe",
@@ -395,13 +401,14 @@ const holdTool = defineTool({
 	},
 });
 
-const resumeTool = defineTool({
+const resumeTool = (names: string) =>
+	defineTool({
 	name: "team_resume",
 	description:
 		"Retoma uma colega (ou o time inteiro) que está em pausa: incrementa a época e destrava a portaria. NÃO acorda " +
 		"ninguém: a colega fica ociosa até receber trabalho real; o que muda é que os pedidos novos voltam a ser entregues.",
 	parameters: obj({
-		agent: str({ description: "Nome da agente (sechzehn, achtzehn, vierzehn, zwanzig) ou 'all' para o time inteiro" }),
+		agent: str({ description: `Nome da agente (${names}) ou 'all' para o time inteiro` }),
 		reason: str({ description: "Por que está retomando" }),
 	}),
 	replay: "unsafe",
@@ -427,9 +434,12 @@ const resumeTool = defineTool({
 	},
 });
 
-export const TeamTools = defineExtension({
-	name: "team",
-	tasks: [AskTask, HoldTask, ReminderTask],
-	tools: [askAgentTool, holdTool, resumeTool, scheduleTool],
-});
+export function createTeamTools(agentNames: readonly string[]): Extension {
+	const roster = agentNames.join(", ");
+	return defineExtension({
+		name: "team",
+		tasks: [AskTask, HoldTask, ReminderTask],
+		tools: [askAgentTool(roster), holdTool(roster), resumeTool(roster), scheduleTool()],
+	});
+}
 

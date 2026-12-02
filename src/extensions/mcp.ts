@@ -2,15 +2,15 @@
 //
 // Two things this file is careful about:
 // - Results are foreign text. Every result is delimited as external content and, when the guard's detector
-//   (`findInjection`) fires, flagged with a `⚠️ [guard]` prefix: a subtle instruction without an obvious keyword is
-//   still foreign text. Results are never retried (see `callTool`): an external tool that sends an email must not run
-//   twice.
-// - The tool list is curated per agent in `mcp.local.json`, and the token used at call time is the caller's own: the
-//   agent is resolved from the roster, never taken from the arguments.
+//   (`findInjection`) fires, flagged with a `⚠️ [guard]` prefix. Results are never retried: an external tool that sends
+//   an email must not run twice.
+// - The tool list is curated per agent in `config/agents.local.json` (`agents.<name>.mcps.<server>`), and the credential
+//   used at call time is the caller's own: the agent is resolved from the roster, never taken from the arguments.
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, type DocumentReader, defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { allowedFor, matchesAny, tokenOf, type McpServerConfig } from "../config/mcp.ts";
+import { allowedFor, type McpAgentAccess, type McpBindings, type McpServerDefinition } from "../config/mcp.ts";
+import { matchesAny } from "../config/json.ts";
 import { findInjection } from "../guard/policy.ts";
 import { callTool, type Discovery, type McpCallResult, type McpTool } from "../mcp/client.ts";
 import { Roster } from "./team.ts";
@@ -23,7 +23,7 @@ export const TOOLSET_WARN = 12;
 /** Rough cost per tool schema in the request, for the warning above (name + description + JSON Schema). */
 const TOKENS_PER_TOOL = 120;
 
-export type McpPlannedTool = { server: McpServerConfig; tool: McpTool; name: string; readOnly: boolean };
+export type McpPlannedTool = { server: McpServerDefinition; tool: McpTool; name: string; readOnly: boolean };
 export type McpPlan = { tools: McpPlannedTool[]; byAgent: Record<string, string[]> };
 
 const hash6 = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 6);
@@ -49,7 +49,7 @@ function parametersOf(schema: McpTool["inputSchema"]): Record<string, unknown> {
 	return copy;
 }
 
-function descriptionOf(server: McpServerConfig, tool: McpTool, log: (line: string) => void): string {
+function descriptionOf(server: McpServerDefinition, tool: McpTool, log: (line: string) => void): string {
 	const raw = (tool.description ?? tool.name).replace(/\s+/g, " ").trim();
 	const capped = raw.length > MAX_DESCRIPTION ? `${raw.slice(0, MAX_DESCRIPTION)}…` : raw;
 	const flags = findInjection(raw);
@@ -59,9 +59,13 @@ function descriptionOf(server: McpServerConfig, tool: McpTool, log: (line: strin
 
 /** A pattern list that matches none of the server's tools is almost always a typo (wrong prefix, wrong name) and its
  * symptom is silence: an `include` leaves the agent with zero tools, an `exclude` lets the tool through. Say it. */
-function warnUnmatched(server: McpServerConfig, tools: readonly McpTool[], agent: string, log: (line: string) => void): void {
-	const access = server.agents[agent];
-	if (!access) return;
+function warnUnmatched(
+	server: McpServerDefinition,
+	access: McpAgentAccess,
+	tools: readonly McpTool[],
+	agent: string,
+	log: (line: string) => void,
+): void {
 	const sample = tools.slice(0, 5).map((tool) => tool.name).join(", ");
 	const hits = (patterns: readonly string[]) =>
 		tools.some((tool) => matchesAny(tool.name, patterns) || matchesAny(`${server.prefix}_${tool.name}`, patterns));
@@ -71,7 +75,12 @@ function warnUnmatched(server: McpServerConfig, tools: readonly McpTool[], agent
 		log(`[mcp] ${server.name}: exclude de ${agent} não casou com nenhuma tool (use o nome sem prefixo, ex.: send_message); tools deste server (nome cru): ${sample}`);
 }
 
-export function planMcpTools(discovered: Discovery, agents: readonly string[], reserved: ReadonlySet<string>, log: (line: string) => void): McpPlan {
+export function planMcpTools(
+	discovered: Discovery,
+	bindings: McpBindings,
+	reserved: ReadonlySet<string>,
+	log: (line: string) => void,
+): McpPlan {
 	const tools: McpPlannedTool[] = [];
 	const byAgent: Record<string, string[]> = {};
 	// name → "server/tool". Two agents of the same server share the discovered tool (same definition); two different
@@ -80,30 +89,31 @@ export function planMcpTools(discovered: Discovery, agents: readonly string[], r
 	const serverOf = new Map<string, string>();
 	for (const { server, agents: scopes } of discovered.servers) {
 		for (const scope of scopes) {
+			const binding = bindings[scope.agent]?.[server.name];
+			if (!binding) continue;
 			for (const tool of scope.tools) {
 				const name = exposedName(server.prefix, tool.name);
 				const key = `${server.name}/${tool.name}`;
-				if (reserved.has(name)) throw new Error(`Tool MCP "${name}" (${key}) colide com uma tool nativa: renomeie o prefix do server em mcp.local.json`);
+				if (reserved.has(name)) throw new Error(`Tool MCP "${name}" (${key}) colide com uma tool nativa: renomeie o prefix do server em config/mcp.local.json`);
 				const known = owner.get(name);
-				if (known && known !== key) throw new Error(`Tool MCP "${name}" (${key}) colide com ${known}: renomeie o prefix do server em mcp.local.json`);
+				if (known && known !== key) throw new Error(`Tool MCP "${name}" (${key}) colide com ${known}: renomeie o prefix do server em config/mcp.local.json`);
 				if (!known) {
 					owner.set(name, key);
 					serverOf.set(name, server.name);
 					tools.push({ server, tool, name, readOnly: tool.annotations?.readOnlyHint === true });
 				}
 				// Curation against THIS agent's own discovered list: with a per-agent key the scopes differ.
-				if (!allowedFor(server, scope.agent, tool.name)) continue;
+				if (!allowedFor(server, binding.access, tool.name)) continue;
 				const list = (byAgent[scope.agent] ??= []);
 				if (!list.includes(name)) list.push(name);
 			}
 		}
 	}
 	for (const { server, agents: scopes } of discovered.servers) {
-		for (const agent of Object.keys(server.agents)) {
-			if (tokenOf(server, agent)) continue;
-			log(`[mcp] ${server.name}: ${agent} sem token, tools omitidas`);
+		for (const scope of scopes) {
+			const binding = bindings[scope.agent]?.[server.name];
+			if (binding) warnUnmatched(server, binding.access, scope.tools, scope.agent, log);
 		}
-		for (const scope of scopes) warnUnmatched(server, scope.tools, scope.agent, log);
 	}
 	// A curated toolset is the point of `include`/`exclude`: say it out loud when one agent gets the whole server.
 	for (const { server } of discovered.servers) {
@@ -169,7 +179,7 @@ function cap(text: string, max: number): string {
 
 /** Untrusted text coming back from a server: ALWAYS delimited (a subtle instruction is still foreign text), and
  * additionally flagged when the guard's rules fire. The body is already capped, so the closing delimiter survives. */
-function asExternal(server: McpServerConfig, tool: string, body: string, flags: readonly string[], log: (line: string) => void): string {
+function asExternal(server: McpServerDefinition, tool: string, body: string, flags: readonly string[], log: (line: string) => void): string {
 	const label = `${server.name}/${tool}`;
 	const open = `<<<CONTEUDO_EXTERNO ${label}>>>`;
 	const close = "<<<FIM EXTERNO>>>";
@@ -193,7 +203,7 @@ function audit(log: (line: string) => void, agent: string | undefined, server: s
 	log(`[mcp] ${agent ?? "?"} → ${server}/${tool} ${ok ? "ok" : "erro"} ${chars} chars ${ms}ms`);
 }
 
-export function createMcpExtension(plan: McpPlan, log: (line: string) => void = console.warn) {
+export function createMcpExtension(plan: McpPlan, bindings: McpBindings, log: (line: string) => void = console.warn) {
 	const tools = plan.tools.map(({ server, tool, name, readOnly }) =>
 		defineTool({
 			name,
@@ -205,20 +215,18 @@ export function createMcpExtension(plan: McpPlan, log: (line: string) => void = 
 				const started = Date.now();
 				const agent = await agentOf(api, api.conversationId, context);
 				// Defense in depth: the plan already omits what the agent may not call, but the name is still reachable
-				// (stale prompt, direct call, another agent's message). Out of scope is an error, never an execution, and
-				// the error says nothing about what the policy allows. `allowedFor` is NOT evaluated for an unresolved
-				// agent: that would leak the policy through the "Sem credencial" message.
-				// Second condition, same reasoning: the tool must also be in THIS agent's DISCOVERED set. An agent whose
-				// discovery failed and has no cache has an empty set, so a tool another agent discovered is not executed
-				// on its behalf — the config saying "allowed" is not enough.
-				if (agent && (!allowedFor(server, agent, tool.name) || !(plan.byAgent[agent] ?? []).includes(name))) {
+				// (stale prompt, direct call, another agent's message). Out of scope is an error, never an execution.
+				// The tool must also be in THIS agent's DISCOVERED set: an agent whose discovery failed has an empty set,
+				// so a tool another agent discovered is not executed on its behalf.
+				const binding = agent ? bindings[agent]?.[server.name] : undefined;
+				if (agent && (!binding || !allowedFor(binding.server, binding.access, tool.name) || !(plan.byAgent[agent] ?? []).includes(name))) {
 					audit(log, agent, server.name, tool.name, false, 0, Date.now() - started);
 					return text(`Tool ${server.name}/${tool.name} não está habilitada para esta agente.`, true);
 				}
-				const token = agent ? tokenOf(server, agent) : undefined;
-				if (!agent || !token) {
+				const token = binding?.access.token;
+				if (!agent || !binding || (server.auth !== "none" && !token)) {
 					audit(log, agent, server.name, tool.name, false, 0, Date.now() - started);
-					return text(`Sem credencial de ${server.name} para esta conversa: peça ao dono para configurar mcp.local.json.`, true);
+					return text(`Sem credencial de ${server.name} para esta conversa: peça ao dono para configurar config/agents.local.json.`, true);
 				}
 				try {
 					const result = await callTool(server, token, tool.name, (args ?? {}) as Record<string, unknown>);

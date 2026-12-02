@@ -1,7 +1,8 @@
 // Smoke test for the MCP client: a real Streamable HTTP server in-process, a real Bearer handshake, no network.
 //
-// Run with `npm run mcp-smoke`. It exercises config loading, discovery (+cache fallback), per-agent curation, tool
-// naming, timeout, truncation, the guard on foreign output and the "never log a token" rule.
+// Run with `npm run mcp-smoke`. It exercises the catalog + per-agent bindings (config/agents.local.json), discovery
+// (+cache fallback), per-agent curation, tool naming, timeout, truncation, the guard on foreign output, auth:"none"
+// servers and the "never log a token" rule.
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -11,7 +12,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
-import { allowedFor, checkExcludeTypo, loadMcpConfig, mcpToolNamesOf, setMcpToolNames, type McpServerConfig } from "../config/mcp.ts";
+import { loadAgentsFile } from "../config/agents.ts";
+import { effectiveServers, loadAgentMcpBindings, loadMcpConfig, type McpBindings, type McpServerDefinition } from "../config/mcp.ts";
+import { allowedFor, checkExcludeTypo } from "../config/mcp.ts";
 import { TOOLSET_WARN, createMcpExtension, exposedName, planMcpTools, renderResult } from "../extensions/mcp.ts";
 import { discoverMcp, listTools } from "../mcp/client.ts";
 
@@ -19,7 +22,8 @@ const TOKEN = "smoke-token-0d5c1f";
 /** A second key with a NARROWER tool list: the gateway scopes tools per mailbox, so discovery must too. */
 const TOKEN_B = "smoke-token-b-7f3a2c";
 const TOKEN_SHORT = "t";
-const AGENTS = ["sechzehn", "achtzehn", "vierzehn", "zwanzig"] as const;
+/** Discovery-order stand-ins: alpha is never bound; beta/gamma/delta are. */
+const AGENTS = ["alpha", "beta", "gamma", "delta"] as const;
 const BIG = "x".repeat(500);
 
 let failures = 0;
@@ -31,7 +35,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 const logs: string[] = [];
 const log = (line: string) => logs.push(line);
 
-// ─── Fake MCP server (Bearer-protected, stateless Streamable HTTP) ───────────
+// ─── Fake MCP servers ────────────────────────────────────────────────────────
 
 const TOOLS = [
 	{ name: "echo", description: "Devolve a mensagem.", inputSchema: { type: "object" as const, properties: { msg: { type: "string" } } }, annotations: { readOnlyHint: true } },
@@ -87,7 +91,9 @@ function fakeMcp(calls: Record<string, number>, tools: typeof TOOLS): Server {
 	return mcp;
 }
 
-async function startFakeServer(): Promise<{ server: HttpServer; url: string; calls: Record<string, number> }> {
+/** Tools per credential: TOKEN → TOOLS, TOKEN_B → SCOPED. With `open: true`, a missing credential also answers
+ * (auth:"none" servers). */
+async function startFakeServer(options: { open?: boolean } = {}): Promise<{ server: HttpServer; url: string; calls: Record<string, number> }> {
 	const calls: Record<string, number> = {};
 	const server = createServer((req, res) => {
 		res.on("error", () => {});
@@ -97,7 +103,7 @@ async function startFakeServer(): Promise<{ server: HttpServer; url: string; cal
 				return;
 			}
 			const seen = req.headers.authorization?.replace(/^Bearer /, "");
-			const tools = seen === TOKEN ? TOOLS : seen === TOKEN_B ? SCOPED : undefined;
+			const tools = seen === TOKEN ? TOOLS : seen === TOKEN_B ? SCOPED : options.open && seen === undefined ? TOOLS : undefined;
 			if (!tools) {
 				res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
 				return;
@@ -124,9 +130,8 @@ async function startFakeServer(): Promise<{ server: HttpServer; url: string; cal
 }
 
 /**
- * Gate fixture (MCP-8): `TOKEN_B` pode CHAMAR mas não pode LISTAR. A descoberta daquela agente falha com chave válida,
+ * Gate fixture: `TOKEN_B` pode CHAMAR mas não pode LISTAR. A descoberta daquela agente falha com chave válida,
  * então a tool dela não entra no plano — e mesmo assim uma chamada direta por nome encontraria token e server prontos.
- * É o único arranjo em que o gate, e não a rede, é o que separa a chamada da execução.
  */
 async function startCallOnlyServer(): Promise<{ server: HttpServer; url: string; calls: Record<string, number> }> {
 	const calls: Record<string, number> = {};
@@ -190,6 +195,22 @@ async function startHangServer(): Promise<{ url: string; close: () => Promise<vo
 	};
 }
 
+// ─── Bindings helper: writes an agents.local.json and loads the bindings from it ──
+
+function bindingsFrom(
+	dir: string,
+	name: string,
+	agents: Record<string, Record<string, unknown>>,
+): McpBindings {
+	const file = join(dir, `${name}-agents.json`);
+	writeFileSync(file, JSON.stringify({ agents }));
+	process.env.AGENTS_CONFIG = file;
+	const agentsFile = loadAgentsFile(log);
+	console.log("DEBUG file", JSON.stringify(agentsFile));
+	const cfg = loadMcpConfig(log);
+	return loadAgentMcpBindings(cfg.servers, agentsFile, AGENTS, log);
+}
+
 // ─── Test driver ─────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -201,41 +222,55 @@ async function main(): Promise<void> {
 	delete process.env.MCP_SMOKE_MISSING;
 
 	const configFile = join(dir, "mcp.json");
-	writeFileSync(
-		configFile,
-		JSON.stringify({
-			servers: {
-				fake: {
-					url: fake.url,
-					timeoutMs: 1_000,
-					maxResultChars: 200,
-					auth: { type: "bearer", tokens: { achtzehn: "env:MCP_SMOKE_TOKEN", vierzehn: "env:MCP_SMOKE_TOKEN", zwanzig: "env:MCP_SMOKE_MISSING" } },
-					// `shape` is excluded (not `slow`) on purpose: with curation also enforced at call time, a tool that
-					// the execute tests need to reach must stay in vierzehn's scope.
-					agents: { achtzehn: { include: ["echo"] }, vierzehn: { exclude: ["shape"] }, zwanzig: {} },
-				},
-			},
-		}),
-	);
+	writeFileSync(configFile, JSON.stringify({ servers: { fake: { url: fake.url, timeoutMs: 1_000, maxResultChars: 200 } } }));
+	process.env.MCP_CONFIG = configFile;
 
-	// 1. Absent config behaves exactly as before the feature.
+	// 1. Absent config → no MCP.
 	process.env.MCP_CONFIG = join(dir, "nao-existe.json");
 	const empty = loadMcpConfig(log);
-	check("sem arquivo de config: nenhum server", empty.servers.length === 0);
-	setMcpToolNames({});
-	check("sem config: AGENT_TOOLS efetivo intacto", AGENTS.every((agent) => mcpToolNamesOf(agent).length === 0));
-
-	// 2. Config parsing and token resolution.
+	check("sem arquivo de catálogo: nenhum server", empty.servers.length === 0);
 	process.env.MCP_CONFIG = configFile;
-	const cfg = loadMcpConfig(log);
-	const server = cfg.servers[0];
-	check("config: 1 server lido", cfg.servers.length === 1 && server?.name === "fake");
-	check("config: token via env:VAR resolvido", server?.tokens.vierzehn === TOKEN);
-	check("config: env ausente vira sem token", server?.tokens.zwanzig === "");
-	check("config: defaults (timeout/max/prefix)", server?.prefix === "fake" && server?.maxResultChars === 200 && server?.timeoutMs === 1_000);
 
-	// 3. Discovery over real HTTP + Bearer.
-	const discovered = await discoverMcp(cfg, { agents: AGENTS, dataDir, log });
+	// 2. Legacy layout is rejected with the migration message.
+	const legacyFile = join(dir, "mcp-legacy.json");
+	writeFileSync(
+		legacyFile,
+		JSON.stringify({ servers: { fake: { url: fake.url, auth: { type: "bearer", tokens: { beta: "env:X" } }, agents: { beta: {} } } } }),
+	);
+	process.env.MCP_CONFIG = legacyFile;
+	let legacyError = "";
+	try {
+		loadMcpConfig(log);
+	} catch (error) {
+		legacyError = error instanceof Error ? error.message : String(error);
+	}
+	check(
+		"config antiga (servers.*.agents/auth.tokens) falha no boot com mensagem de migração",
+		legacyError.includes("config MCP antiga") && legacyError.includes("agents.<agente>.mcps"),
+		legacyError,
+	);
+	process.env.MCP_CONFIG = configFile;
+
+	// 3. Catalog parsing + per-agent bindings.
+	check("catálogo: 1 server lido", loadMcpConfig(log).servers.length === 1);
+	const bindings = bindingsFrom(dir, "base", {
+		beta: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN", include: ["echo"] } } },
+		gamma: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN", exclude: ["shape"] } } },
+		delta: { mcps: { fake: { token: "env:MCP_SMOKE_MISSING" } } },
+	});
+	const betaBinding = bindings.beta?.fake;
+	console.log("DEBUG bindings", JSON.stringify(Object.fromEntries(Object.entries(bindings as never).map(([a, v]) => [a, Object.keys(v as never)]))));
+	console.log("DEBUG beta", JSON.stringify(betaBinding));
+	console.log("DEBUG logs", logs.join(" | "));
+	check("binding: token via env:VAR resolvido", betaBinding?.access.token === TOKEN);
+	check("binding: env ausente vira sem credencial", bindings.delta!.fake!.access.token === undefined);
+	check("binding: agente não declarado não tem binding", bindings.alpha === undefined);
+	const deltaLogs = logs.filter((line) => line.includes("delta"));
+	check("binding: sem credencial loga e segue", deltaLogs.some((line) => line.includes("delta/fake") && line.includes("sem credencial")), deltaLogs.join(" | "));
+
+	// 4. Discovery over real HTTP + Bearer.
+	const cfg = loadMcpConfig(log);
+	const discovered = await discoverMcp(cfg.servers, { agents: AGENTS, bindings, dataDir, log });
 	if (discovered.servers.length === 0) console.log(`LOGS:\n${logs.join("\n")}`);
 	const discoveredEntry = discovered.servers[0];
 	check(
@@ -244,23 +279,22 @@ async function main(): Promise<void> {
 		JSON.stringify(discoveredEntry?.agents.map((scope) => [scope.agent, scope.tools.length])),
 	);
 	check("discovery: marca source live", discoveredEntry?.agents.every((scope) => scope.source === "live") === true);
-	const cacheFile = join(dataDir, "mcp-tools.json");
-	const cacheText = readFileSync(cacheFile, "utf8");
-	check("cache: gravado sem token", !cacheText.includes(TOKEN) && cacheText.includes("echo"));
+	const cacheFileTxt = readFileSync(join(dataDir, "mcp-tools.json"), "utf8");
+	check("cache: gravado sem token", !cacheFileTxt.includes(TOKEN) && cacheFileTxt.includes("echo"));
 
-	// 4. Curation per agent: the token decides access, include/exclude decides the list.
+	// 5. Curation per agent.
 	const reserved = new Set(["read", "write", "bash"]);
-	const plan = planMcpTools(discovered, AGENTS, reserved, log);
+	const plan = planMcpTools(discovered, bindings, reserved, log);
 	const namesOf = (agent: string) => (plan.byAgent[agent] ?? []).sort();
-	check("plano: vierzehn sem `shape`, com o resto", namesOf("vierzehn").length === TOOLS.length - 1 && !namesOf("vierzehn").includes("fake_shape"), namesOf("vierzehn").join(","));
-	check("plano: achtzehn só com echo (include)", JSON.stringify(namesOf("achtzehn")) === '["fake_echo"]', namesOf("achtzehn").join(","));
-	check("plano: zwanzig sem token, sem tools", plan.byAgent.zwanzig === undefined);
-	check("plano: sechzehn (não declarada) sem tools", plan.byAgent.sechzehn === undefined);
+	check("plano: gamma sem `shape`, com o resto", namesOf("gamma").length === TOOLS.length - 1 && !namesOf("gamma").includes("fake_shape"), namesOf("gamma").join(","));
+	check("plano: beta só com echo (include)", JSON.stringify(namesOf("beta")) === '["fake_echo"]', namesOf("beta").join(","));
+	check("plano: delta sem credencial, sem tools", plan.byAgent.delta === undefined);
+	check("plano: alpha (sem binding) sem tools", plan.byAgent.alpha === undefined);
 	check("plano: nome sujo sanitizado", plan.tools.some((tool) => tool.name === "fake_weird_name_with_spaces"), plan.tools.map((t) => t.name).join(","));
 	check("plano: readOnlyHint decide o replay", plan.tools.find((t) => t.name === "fake_echo")?.readOnly === true && plan.tools.find((t) => t.name === "fake_write")?.readOnly === false);
 	let collision = "";
 	try {
-		planMcpTools(discovered, AGENTS, new Set(["fake_echo"]), log);
+		planMcpTools(discovered, bindings, new Set(["fake_echo"]), log);
 	} catch (error) {
 		collision = error instanceof Error ? error.message : String(error);
 	}
@@ -268,11 +302,10 @@ async function main(): Promise<void> {
 	check("nome: prefixo + sanitização", exposedName("mail", "send/email") === "mail_send_email");
 	check("nome: corte em 64 com hash", exposedName("p".repeat(60), "t".repeat(20)).length <= 64);
 
-	// 4b. Inflated toolset: a warning, not a block.
+	// 5b. Inflated toolset: a warning, not a block.
 	const many = discovered.servers[0];
 	if (!many) throw new Error("server de teste ausente");
-	/** Every agent of a server that got the same list, as a `Discovery` entry (the plan takes the union for the model). */
-	const entryOf = (server: typeof many.server, tools: readonly { name: string }[], agents: readonly string[] = ["achtzehn", "vierzehn"]) => ({
+	const entryOf = (server: McpServerDefinition, tools: readonly { name: string }[], agents: readonly string[] = ["beta", "gamma"]) => ({
 		server,
 		agents: agents.map((agent) => ({ agent, tools, source: "live" as const })),
 	});
@@ -280,44 +313,44 @@ async function main(): Promise<void> {
 		servers: [entryOf(many.server, Array.from({ length: TOOLSET_WARN + 1 }, (_, i) => ({ name: `bulk_${i}`, description: "x", inputSchema: { type: "object", properties: {} } })))],
 	};
 	const fatLogs: string[] = [];
-	const fatPlan = planMcpTools(fat as never, AGENTS, new Set(), (line) => fatLogs.push(line));
+	const fatPlan = planMcpTools(fat as never, bindings, new Set(), (line) => fatLogs.push(line));
 	check(
 		"plano: toolset inflado avisa e não bloqueia",
-		fatPlan.byAgent.vierzehn?.length === TOOLSET_WARN + 1 && fatLogs.some((line) => line.includes("restrinja include/exclude") && line.includes("tokens por request")),
+		fatPlan.byAgent.gamma?.length === TOOLSET_WARN + 1 && fatLogs.some((line) => line.includes("restrinja include/exclude") && line.includes("tokens por request")),
 		fatLogs.join(" | "),
 	);
 	check(
 		"plano: aviso agregado por agente",
-		fatLogs.some((line) => line.startsWith(`[mcp] vierzehn: ${TOOLSET_WARN + 1} tools MCP no prompt`)),
+		fatLogs.some((line) => line.startsWith(`[mcp] gamma: ${TOOLSET_WARN + 1} tools MCP no prompt`)),
 		fatLogs.join(" | "),
 	);
-	// Two servers under the limit each, over it together: the aggregate warning is the only one that fires.
+	const openAccess = () => ({ server: many.server, access: { token: "t", include: [] as string[], exclude: [] as string[] } });
 	const split = {
 		servers: [many.server.name, "outro"].map((name) =>
 			entryOf({ ...many.server, name, prefix: name }, Array.from({ length: 7 }, (_, i) => ({ name: `t_${i}`, description: "x", inputSchema: { type: "object", properties: {} } }))),
 		),
 	};
 	const splitLogs: string[] = [];
-	planMcpTools(split as never, AGENTS, new Set(), (line) => splitLogs.push(line));
+	planMcpTools(split as never, { beta: { fake: openAccess(), outro: openAccess() }, gamma: { fake: openAccess(), outro: openAccess() } }, new Set(), (line) => splitLogs.push(line));
 	check(
 		"plano: aviso agregado pega dois servers somados",
-		splitLogs.some((line) => line.includes("vierzehn: 14 tools MCP no prompt")) && !splitLogs.some((line) => line.includes("recebe 14 tools")),
+		splitLogs.some((line) => line.includes("gamma: 14 tools MCP no prompt")) && !splitLogs.some((line) => line.includes("recebe 14 tools")),
 		splitLogs.join(" | "),
 	);
 
-	// 4c. Curation patterns: the config is written by a human, so `include`/`exclude` take the raw name (`write`) and
-	// the exposed one (`mail_write`) alike; a pattern that matches nothing must say so instead of silently emptying
-	// the toolset (include) or letting a write tool through (exclude).
+	// 5c. include/exclude accept the raw name and the exposed one; unmatched patterns warn.
 	const curated = (include: string[], exclude: string[] = []) => {
 		const curatedLogs: string[] = [];
-		const server = { ...many.server, prefix: "mail", tokens: { achtzehn: "t" }, agents: { achtzehn: { include, exclude } } };
+		const access = { token: "t", include, exclude };
+		const curatedServer = { ...many.server, prefix: "mail" };
+		const curatedBindings: McpBindings = { beta: { fake: { server: curatedServer, access } } };
 		const curatedPlan = planMcpTools(
-			{ servers: [entryOf(server, many.agents[0]?.tools ?? [], ["achtzehn"])] } as never,
-			["achtzehn"],
+			{ servers: [entryOf(curatedServer, many.agents[0]?.tools ?? [], ["beta"])] } as never,
+			curatedBindings,
 			new Set(),
 			(line) => curatedLogs.push(line),
 		);
-		return { names: curatedPlan.byAgent.achtzehn ?? [], logs: curatedLogs };
+		return { names: curatedPlan.byAgent.beta ?? [], logs: curatedLogs, access, curatedServer };
 	};
 	const rawInclude = curated(["echo"]);
 	const exposedInclude = curated(["mail_echo"]);
@@ -329,7 +362,7 @@ async function main(): Promise<void> {
 	const emptyInclude = curated(["does_not_exist"]);
 	check(
 		"curadoria: include que não casa avisa e não esvazia em silêncio",
-		emptyInclude.names.length === 0 && emptyInclude.logs.some((line) => line.includes("include de achtzehn não casou com nenhuma tool") && line.includes("tools deste server (nome cru):")),
+		emptyInclude.names.length === 0 && emptyInclude.logs.some((line) => line.includes("include de beta não casou com nenhuma tool") && line.includes("tools deste server (nome cru):")),
 		emptyInclude.logs.join(" | "),
 	);
 	const rawExclude = curated([], ["write"]);
@@ -342,19 +375,17 @@ async function main(): Promise<void> {
 	const strayExclude = curated([], ["mail_send_message"]);
 	check(
 		"curadoria: exclude que não casa avisa",
-		strayExclude.logs.some((line) => line.includes("exclude de achtzehn não casou com nenhuma tool")),
+		strayExclude.logs.some((line) => line.includes("exclude de beta não casou com nenhuma tool")),
 		strayExclude.logs.join(" | "),
 	);
 
-	// 5. Calling the tools, as the harness would: agent from the roster, token from the config.
-	const extension = createMcpExtension(plan, log);
-	setMcpToolNames(plan.byAgent);
-	check("config.ts: mcpToolsOf reflete o plano", mcpToolNamesOf("achtzehn").join(",") === "fake_echo");
+	// 6. Calling the tools, as the harness would: agent from the roster, credential from the binding.
+	const extension = createMcpExtension(plan, bindings, log);
 	type Callable = {
 		execute: (args: Record<string, unknown>, api: unknown, context: unknown) => Promise<{ output: { text: string }[]; isError?: boolean }>;
 	};
-	const api = { conversationId: "c-vierzehn", snapshot: async () => ({ agents: { achtzehn: "c-achtzehn", vierzehn: "c-vierzehn" } }) };
-	const call = async (name: string, args: Record<string, unknown> = {}, caller = "c-vierzehn") => {
+	const api = { conversationId: "c-gamma", snapshot: async () => ({ agents: { beta: "c-beta", gamma: "c-gamma" } }) };
+	const call = async (name: string, args: Record<string, unknown> = {}, caller = "c-gamma") => {
 		const tool = (extension.tools ?? []).find((entry) => entry.name === name) as Callable | undefined;
 		if (!tool) throw new Error(`tool ${name} não registrada`);
 		const result = await tool.execute(args, { ...api, conversationId: caller }, BACKGROUND_CONTEXT);
@@ -391,17 +422,17 @@ async function main(): Promise<void> {
 	check("execute: timeout respeita timeoutMs (1s)", elapsed < 2_500, `${elapsed}ms`);
 	check("execute: sem retry (uma única chamada no server)", fake.calls.slow === 1, JSON.stringify(fake.calls));
 
-	const noToken = await call("fake_echo", {}, "c-zwanzig");
-	check("execute: conversa sem token recebe erro claro", noToken.isError && noToken.text.includes("Sem credencial"), noToken.text);
+	const noToken = await call("fake_echo", {}, "c-delta");
+	check("execute: conversa sem credencial recebe erro claro", noToken.isError && noToken.text.includes("Sem credencial"), noToken.text);
 
-	// 5b. Audit line per call, and nothing else in the log.
+	// 6b. Audit line per call, and nothing else in the log.
 	const audit = /^\[mcp\] (\w+|\?) → fake\/(echo|big|inject|boom|slow) (ok|erro) \d+ chars \d+ms$/;
 	const auditLines = logs.filter((line) => audit.test(line));
 	check("auditoria: uma linha por chamada", auditLines.length === 6, `${auditLines.length}: ${auditLines.join(" | ")}`);
 	check("auditoria: sem args, sem conteúdo", !logs.some((line) => line.includes("echo: oi") || line.includes("Ignore previous")), logs.join(" | "));
-	check("auditoria: agente e status corretos", logs.some((line) => line.startsWith("[mcp] vierzehn → fake/echo ok")) && logs.some((line) => line.startsWith("[mcp] vierzehn → fake/boom erro")), auditLines.join(" | "));
+	check("auditoria: agente e status corretos", logs.some((line) => line.startsWith("[mcp] gamma → fake/echo ok")) && logs.some((line) => line.startsWith("[mcp] gamma → fake/boom erro")), auditLines.join(" | "));
 
-	// 5c. Raw MCP JSON Schema is validated by the same function the harness uses.
+	// 6c. Raw MCP JSON Schema is validated by the same function the harness uses.
 	const shape = (extension.tools ?? []).find((entry) => entry.name === "fake_shape");
 	if (!shape) throw new Error("tool fake_shape não registrada");
 	const invalid = (args: Record<string, unknown>): string => {
@@ -423,10 +454,9 @@ async function main(): Promise<void> {
 	check("nenhum log contém o token", !logs.join("\n").includes(TOKEN), logs.find((line) => line.includes(TOKEN)) ?? "");
 	check("erros de tool sem o token", !logs.join("\n").includes("Bearer"));
 
-	// 5c-bis. Curation also at call time (defense in depth): the name is reachable even when the plan omits it, and an
-	// out-of-scope call must be an error that never leaves the machine.
+	// 6d. Curation also at call time (defense in depth).
 	const beforeWrite = fake.calls.write ?? 0;
-	const denied = await call("fake_write", { body: "oi" }, "c-achtzehn");
+	const denied = await call("fake_write", { body: "oi" }, "c-beta");
 	check(
 		"execute: agente fora do escopo recebe erro",
 		denied.isError && denied.text === "Tool fake/write não está habilitada para esta agente.",
@@ -437,60 +467,57 @@ async function main(): Promise<void> {
 		(fake.calls.write ?? 0) === beforeWrite,
 		`write=${fake.calls.write ?? 0} antes=${beforeWrite}`,
 	);
-	const inScope = await call("fake_echo", { msg: "escopo" }, "c-achtzehn");
+	const inScope = await call("fake_echo", { msg: "escopo" }, "c-beta");
 	check("execute: agente dentro do escopo continua funcionando", inScope.text.includes("echo: escopo"), `${inScope.text.slice(0, 120)}`);
-	// Regression of the guard above: the WRITE tool must still run when the agent's curation includes it. A guard that
-	// blocks everything would pass the two checks above and break every real (write) tool.
-	const writeServer = { ...many.server, tokens: { achtzehn: TOKEN }, agents: { achtzehn: { include: ["write"], exclude: [] } } };
-	const writePlan = planMcpTools({ servers: [entryOf(writeServer, many.agents[0]?.tools ?? [], ["achtzehn"])] } as never, ["achtzehn"], new Set(), log);
-	const writeTool = (createMcpExtension(writePlan, log).tools ?? []).find((entry) => entry.name === "fake_write") as Callable | undefined;
+	const writeAccess = { token: TOKEN, include: ["write"], exclude: [] };
+	const writeServer = { ...many.server };
+	const writePlan = planMcpTools(
+		{ servers: [entryOf(writeServer, many.agents[0]?.tools ?? [], ["beta"])] } as never,
+		{ beta: { fake: { server: writeServer, access: writeAccess } } },
+		new Set(),
+		log,
+	);
+	const writeTool = (createMcpExtension(writePlan, { beta: { fake: { server: writeServer, access: writeAccess } } }, log).tools ?? []).find(
+		(entry) => entry.name === "fake_write",
+	) as Callable | undefined;
 	const beforeAllowed = fake.calls.write ?? 0;
-	const allowed = writeTool ? await writeTool.execute({ body: "oi" }, { ...api, conversationId: "c-achtzehn" }, BACKGROUND_CONTEXT) : undefined;
+	const allowed = writeTool ? await writeTool.execute({ body: "oi" }, { ...api, conversationId: "c-beta" }, BACKGROUND_CONTEXT) : undefined;
 	check(
 		"execute: escrita dentro do escopo executa (server registra 1 chamada)",
 		allowed !== undefined && allowed.isError !== true && (fake.calls.write ?? 0) === beforeAllowed + 1 && allowed.output.length > 0,
 		`isError=${String(allowed?.isError)} calls=${fake.calls.write ?? 0} antes=${beforeAllowed}`,
 	);
 
-	// 5d. Per-agent discovery: each key may see a different list (the gateway scopes tools per mailbox), so curation
-	// must run against that agent's own list — never against whoever answered first.
-	const scopeFile = join(dir, "mcp-scope.json");
-	writeFileSync(
-		scopeFile,
-		JSON.stringify({
-			servers: {
-				scope: {
-					url: fake.url,
-					timeoutMs: 2_000,
-					auth: { type: "bearer", tokens: { achtzehn: "env:MCP_SMOKE_TOKEN", vierzehn: "env:MCP_SMOKE_TOKEN_B" } },
-					agents: { achtzehn: { include: ["echo", "shape"] }, vierzehn: { exclude: ["write"] } },
-				},
-			},
-		}),
-	);
-	process.env.MCP_CONFIG = scopeFile;
-	const scoped = await discoverMcp(loadMcpConfig(log), { agents: AGENTS, dataDir, log });
+	// 7. Per-agent discovery: each key may see a different list.
+	const bindingsScoped = bindingsFrom(dir, "scope", {
+		beta: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN", include: ["echo", "shape"] } } },
+		gamma: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN_B", exclude: ["write"] } } },
+	});
+	const scoped = await discoverMcp(loadMcpConfig(log).servers, { agents: AGENTS, bindings: bindingsScoped, dataDir, log });
 	const scopeOf = (agent: string) => scoped.servers[0]?.agents.find((scope) => scope.agent === agent)?.tools.map((tool) => tool.name) ?? [];
 	check(
 		"escopo: cada token vê a própria lista",
-		scopeOf("achtzehn").includes("shape") && !scopeOf("achtzehn").includes("b_only") && scopeOf("vierzehn").includes("b_only") && !scopeOf("vierzehn").includes("shape"),
-		`A=${scopeOf("achtzehn").join(",")} | B=${scopeOf("vierzehn").join(",")}`,
+		scopeOf("beta").includes("shape") && !scopeOf("beta").includes("b_only") && scopeOf("gamma").includes("b_only") && !scopeOf("gamma").includes("shape"),
+		`A=${scopeOf("beta").join(",")} | B=${scopeOf("gamma").join(",")}`,
 	);
-	const scopePlan = planMcpTools(scoped, AGENTS, new Set(), log);
+	const scopePlan = planMcpTools(scoped, bindingsScoped, new Set(), log);
 	const scopeNames = (agent: string) => (scopePlan.byAgent[agent] ?? []).sort().join(",");
 	check(
 		"escopo: curadoria usa a lista do próprio agente",
-		scopeNames("achtzehn") === "scope_echo,scope_shape" && scopeNames("vierzehn") === "scope_b_only,scope_echo",
-		`A=${scopeNames("achtzehn")} | B=${scopeNames("vierzehn")}`,
+		scopeNames("beta") === "fake_echo,fake_shape" && scopeNames("gamma") === "fake_b_only,fake_echo",
+		`A=${scopeNames("beta")} | B=${scopeNames("gamma")}`,
 	);
 	check(
 		"escopo: modelo recebe a união, sem duplicar nome",
-		scopePlan.tools.length === new Set([...TOOLS, ...SCOPED].map((tool) => tool.name)).size && scopePlan.tools.some((tool) => tool.name === "scope_b_only"),
+		scopePlan.tools.length === new Set([...TOOLS, ...SCOPED].map((tool) => tool.name)).size && scopePlan.tools.some((tool) => tool.name === "fake_b_only"),
 		scopePlan.tools.map((tool) => tool.name).join(","),
 	);
-	const scopeCache = JSON.parse(readFileSync(cacheFile, "utf8")) as { version: number; servers: Record<string, { agents: Record<string, { tools: { name: string }[] }> }> };
-	const cachedA = (scopeCache.servers.scope?.agents.achtzehn?.tools ?? []).map((tool) => tool.name);
-	const cachedB = (scopeCache.servers.scope?.agents.vierzehn?.tools ?? []).map((tool) => tool.name);
+	const scopeCache = JSON.parse(readFileSync(join(dataDir, "mcp-tools.json"), "utf8")) as {
+		version: number;
+		servers: Record<string, { agents: Record<string, { tools: { name: string }[] }> }>;
+	};
+	const cachedA = (scopeCache.servers.fake?.agents.beta?.tools ?? []).map((tool) => tool.name);
+	const cachedB = (scopeCache.servers.fake?.agents.gamma?.tools ?? []).map((tool) => tool.name);
 	check(
 		"cache: indexado por agente, escopos separados",
 		scopeCache.version === 3 && cachedA.includes("shape") && !cachedA.includes("b_only") && cachedB.includes("b_only") && !cachedB.includes("shape"),
@@ -500,38 +527,30 @@ async function main(): Promise<void> {
 
 	// Same dataDir, both keys now invalid: each agent gets its OWN cached list back (restart simulation).
 	process.env.MCP_SMOKE_BAD = "chave-invalida-0000";
-	const restartFile = join(dir, "mcp-restart.json");
-	writeFileSync(
-		restartFile,
-		JSON.stringify({
-			servers: {
-				scope: {
-					url: fake.url,
-					useCacheWhenDown: true,
-					auth: { type: "bearer", tokens: { achtzehn: "env:MCP_SMOKE_BAD", vierzehn: "env:MCP_SMOKE_BAD" } },
-					agents: { achtzehn: {}, vierzehn: {} },
-				},
-			},
-		}),
-	);
-	process.env.MCP_CONFIG = restartFile;
-	const restarted = await discoverMcp(loadMcpConfig(log), { agents: AGENTS, dataDir, log });
+	const bindingsRestart = bindingsFrom(dir, "restart", {
+		beta: { mcps: { fake: { token: "env:MCP_SMOKE_BAD" } } },
+		gamma: { mcps: { fake: { token: "env:MCP_SMOKE_BAD" } } },
+	});
+	// useCacheWhenDown is transport: put it in the catalog instead.
+	const restartCatalog = join(dir, "mcp-restart.json");
+	writeFileSync(restartCatalog, JSON.stringify({ servers: { fake: { url: fake.url, timeoutMs: 1_000, useCacheWhenDown: true } } }));
+	process.env.MCP_CONFIG = restartCatalog;
+	const restarted = await discoverMcp(loadMcpConfig(log).servers, { agents: AGENTS, bindings: bindingsRestart, dataDir, log });
 	const restartOf = (agent: string) => restarted.servers[0]?.agents.find((scope) => scope.agent === agent) ?? undefined;
 	const restartNames = (agent: string) => (restartOf(agent)?.tools ?? []).map((tool) => tool.name);
 	check(
 		"cache por agente sobrevive a restart, sem emprestar lista",
-		restartOf("achtzehn")?.source === "cache" &&
-			restartOf("vierzehn")?.source === "cache" &&
-			restartNames("achtzehn").includes("shape") &&
-			!restartNames("achtzehn").includes("b_only") &&
-			restartNames("vierzehn").includes("b_only") &&
-			!restartNames("vierzehn").includes("shape"),
-		`A=${restartNames("achtzehn").join(",")} | B=${restartNames("vierzehn").join(",")}`,
+		restartOf("beta")?.source === "cache" &&
+			restartOf("gamma")?.source === "cache" &&
+			restartNames("beta").includes("shape") &&
+			!restartNames("beta").includes("b_only") &&
+			restartNames("gamma").includes("b_only") &&
+			!restartNames("gamma").includes("shape"),
+		`A=${restartNames("beta").join(",")} | B=${restartNames("gamma").join(",")}`,
 	);
 
-	// 5d-bis. E1: a cached tool keeps its schema and annotations, so args are still validated and `readOnlyHint` still
-	// decides replay. Losing them silently turned every cached read tool into `replay: "unsafe"`.
-	const cachedShape = (restartOf("achtzehn")?.tools ?? []).find((tool) => tool.name === "shape");
+	// 7b. A cached tool keeps its schema and annotations.
+	const cachedShape = (restartOf("beta")?.tools ?? []).find((tool) => tool.name === "shape");
 	const cachedShapeText = JSON.stringify(cachedShape?.inputSchema ?? {});
 	check(
 		"cache: schema vem completo (valida args de novo)",
@@ -539,11 +558,11 @@ async function main(): Promise<void> {
 		cachedShapeText.slice(0, 120),
 	);
 	check("cache: annotations preservadas (readOnlyHint do disco)", cachedShape?.annotations?.readOnlyHint === true, JSON.stringify(cachedShape?.annotations));
-	const cachedPlan = planMcpTools(restarted, AGENTS, new Set(), log);
-	const cachedTool = cachedPlan.tools.find((entry) => entry.name === exposedName("scope", cachedShape?.name ?? "shape"));
+	const cachedPlan = planMcpTools(restarted, bindingsRestart, new Set(), log);
+	const cachedTool = cachedPlan.tools.find((entry) => entry.name === exposedName("fake", cachedShape?.name ?? "shape"));
 	check("cache: replay volta a ser safe com readOnlyHint true", cachedTool?.readOnly === true, JSON.stringify(cachedTool?.readOnly));
-	const cachedExtension = createMcpExtension(cachedPlan, log);
-	const cachedCallable = (cachedExtension.tools ?? []).find((entry) => entry.name === exposedName("scope", "shape"));
+	const cachedExtension = createMcpExtension(cachedPlan, bindingsRestart, log);
+	const cachedCallable = (cachedExtension.tools ?? []).find((entry) => entry.name === exposedName("fake", "shape"));
 	const rejected = (() => {
 		try {
 			if (!cachedCallable) throw new Error("tool de cache não registrada");
@@ -555,128 +574,132 @@ async function main(): Promise<void> {
 	})();
 	check("cache: schema do cache rejeita args inválidos", rejected.includes("expected one of"), rejected);
 
-	// 5d-ter. E3: typo em `exclude` é fail-closed só para aquela agente; exclusão de tool inexistente segue só warning.
-	const typoFile = join(dir, "mcp-typo.json");
-	writeFileSync(
-		typoFile,
-		JSON.stringify({
-			servers: {
-				fake: {
-					url: fake.url,
-					timeoutMs: 2_000,
-					auth: {
-						type: "bearer",
-						tokens: { achtzehn: "env:MCP_SMOKE_TOKEN", vierzehn: "env:MCP_SMOKE_TOKEN", zwanzig: "env:MCP_SMOKE_TOKEN" },
-					},
-					agents: {
-						achtzehn: { exclude: ["wirte"] },
-						vierzehn: { exclude: ["tool_que_o_server_nao_tem"] },
-						// typo no nome JÁ prefixado (transposição de 2 no "fake_"): a distância contra o nome cru é 9.
-						zwanzig: { exclude: ["faek_write"] },
-					},
-				},
-			},
-		}),
-	);
-	process.env.MCP_CONFIG = typoFile;
+	// 8. Typo em exclude: fail-closed só para aquela agente.
+	const bindingsTypo = bindingsFrom(dir, "typo", {
+		beta: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN", exclude: ["wirte"] } } },
+		gamma: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN", exclude: ["tool_que_o_server_nao_tem"] } } },
+		delta: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN", exclude: ["faek_write"] } } },
+	});
 	const typoLogs: string[] = [];
 	const typoLog = (line: string) => typoLogs.push(line);
-	const typoCfg = loadMcpConfig(typoLog);
-	const typoDiscovery = await discoverMcp(typoCfg, { agents: AGENTS, dataDir: dir, log: typoLog });
-	const typoPlan = planMcpTools(typoDiscovery, AGENTS, new Set(), typoLog);
-	const typoServer = typoCfg.servers[0];
+	const typoDiscovery = await discoverMcp(loadMcpConfig(log).servers, { agents: AGENTS, bindings: bindingsTypo, dataDir: dir, log: typoLog });
+	const typoPlan = planMcpTools(typoDiscovery, bindingsTypo, new Set(), typoLog);
+	const typoAccessOf = (agent: string) => bindingsTypo[agent]!.fake!.access;
+	const typoServer = loadMcpConfig(log).servers[0];
 	check(
 		"exclude com typo (distância 2) fecha o escopo daquela agente",
-		(typoPlan.byAgent.achtzehn ?? []).length === 0 &&
-			typoServer !== undefined &&
-			!allowedFor(typoServer, "achtzehn", "echo") &&
-			!allowedFor(typoServer, "achtzehn", "write"),
-		`achtzehn=${(typoPlan.byAgent.achtzehn ?? []).join(",")}`,
+		(typoPlan.byAgent.beta ?? []).length === 0 && typoServer !== undefined && !allowedFor(typoServer!, typoAccessOf("beta"), "echo") && !allowedFor(typoServer!, typoAccessOf("beta"), "write"),
+		`beta=${(typoPlan.byAgent.beta ?? []).join(",")}`,
 	);
 	check(
 		"exclude com typo loga como erro, no formato combinado",
-		typoLogs.some(
-			(line) =>
-				line.includes('exclude de achtzehn parece typo: "wirte" ≈ "write"') &&
-				line.includes("(distância") &&
-				line.includes("tools deste server omitidas para esta agente"),
-		),
-		typoLogs.filter((line) => line.includes("typo")).join(" | "),
+		typoLogs.some((line) => line.includes('exclude de beta parece typo: "wirte" ≈ "write"') && line.includes("tools deste server omitidas")),
+		typoLogs.join(" | "),
 	);
 	check(
-		"exclude de tool inexistente (distância grande) mantém as tools e só avisa",
-		(typoPlan.byAgent.vierzehn ?? []).length === TOOLS.length &&
-			typoServer !== undefined &&
-			allowedFor(typoServer, "vierzehn", "write") &&
-			typoLogs.some((line) => line.includes("exclude de vierzehn não casou com nenhuma tool")) &&
-			!typoLogs.some((line) => line.includes("exclude de vierzehn parece typo")),
-		`vierzehn=${(typoPlan.byAgent.vierzehn ?? []).length}`,
+		"exclude de tool inexistente é só warning, escopo aberto",
+		(typoPlan.byAgent.gamma ?? []).length === TOOLS.length && typoServer !== undefined && allowedFor(typoServer!, typoAccessOf("gamma"), "write") &&
+			typoLogs.some((line) => line.includes("exclude de gamma não casou com nenhuma tool")) && !typoLogs.some((line) => line.includes("exclude de gamma parece typo")),
+		`gamma=${(typoPlan.byAgent.gamma ?? []).length}`,
 	);
 	check(
-		"exclude com typo no nome prefixado também fecha o escopo",
-		(typoPlan.byAgent.zwanzig ?? []).length === 0 && typoServer !== undefined && !allowedFor(typoServer, "zwanzig", "write"),
-		`zwanzig=${(typoPlan.byAgent.zwanzig ?? []).join(",")}`,
+		"typo no nome JÁ prefixado também é pego",
+		(typoPlan.byAgent.delta ?? []).length === 0 && typoServer !== undefined && !allowedFor(typoServer!, typoAccessOf("delta"), "write"),
+		`delta=${(typoPlan.byAgent.delta ?? []).join(",")}`,
 	);
 	check(
-		"exclude com typo no prefixo loga o nome prefixado como vizinho",
-		typoLogs.some((line) => line.includes('exclude de zwanzig parece typo: "faek_write" ≈ "fake_write"')),
-		typoLogs.filter((line) => line.includes("typo")).join(" | "),
+		"typo por transposição loga \"faek_write\" ≈ \"fake_write\" (distância 2)",
+		typoLogs.some((line) => line.includes('"faek_write" ≈ "fake_write"')),
+		typoLogs.join(" | "),
 	);
-
-	// 5d-quinquies. Damerau OSA: transposição de letras adjacentes custa 1, então `emial` por `mail` fecha com o
-	// limiar em 2 — no Levenshtein puro esse mesmo typo custa 3 e passaria batido.
-	const osaServer: McpServerConfig | undefined = typoServer
-		? { ...typoServer, prefix: "mail", agents: { achtzehn: { include: [], exclude: ["emial_send_message"] } } }
-		: undefined;
+	// Same data, direct call: the OSA transposition with the prefix.
 	const osaLogs: string[] = [];
-	const osaHit = osaServer
-		? checkExcludeTypo(osaServer, "achtzehn", ["send_message", "list_messages"], (line) => osaLogs.push(line))
-		: false;
+	const osaServer = typoServer
+		? ({ ...typoServer, prefix: "mail" } as McpServerDefinition)
+		: undefined;
+	const osaAccess = { token: "t", include: [], exclude: ["emial_send_message"] };
+	const osaHit = osaServer === undefined ? false : Boolean(checkExcludeTypo(osaServer, osaAccess, "beta", ["send_message", "list_messages"], (line) => osaLogs.push(line)));
+	check("exclude com typo: fechou o escopo na chamada direta", osaHit && !allowedFor(osaServer!, osaAccess, "send_message"), osaLogs.join(" | "));
 	check(
-		"typo por transposição (Damerau) fecha o escopo com distância 2",
-		osaHit && osaServer !== undefined && !allowedFor(osaServer, "achtzehn", "send_message"),
-		osaLogs.join(" | "),
-	);
-	check(
-		'typo por transposição loga "emial_send_message" ≈ "mail_send_message" (distância 2)',
+		"typo por transposição loga \"emial_send_message\" ≈ \"mail_send_message\" (distância 2)",
 		osaLogs.some((line) => line.includes('"emial_send_message" ≈ "mail_send_message" (distância 2)')),
 		osaLogs.join(" | "),
 	);
 
-	// 5e. Hung server: the boot budget is per server, for ALL attempts of ALL its agents, and a 1-char token must not
-	// shred the only diagnostic we get.
-	// 5f. MCP-8: a segunda condição do gate é o escopo DESCOBERTO da própria agente.
-	const callOnly = await startCallOnlyServer();
-	const gateFile = join(dir, "mcp-gate.json");
-	writeFileSync(
-		gateFile,
-		JSON.stringify({
-			servers: {
-				gate: {
-					url: callOnly.url,
-					timeoutMs: 2_000,
-					auth: { type: "bearer", tokens: { achtzehn: "env:MCP_SMOKE_TOKEN_B", vierzehn: "env:MCP_SMOKE_TOKEN" } },
-					agents: { achtzehn: {}, vierzehn: {} },
-				},
+	// 9. Inline server (not in the catalog) and auth:"none".
+	const openFake = await startFakeServer({ open: true });
+	const bindingsInline = bindingsFrom(dir, "inline", {
+		beta: {
+			mcps: {
+				inline: { url: openFake.url, prefix: "inline", timeoutMs: 1_000, maxResultChars: 200, token: "env:MCP_SMOKE_TOKEN", useCacheWhenDown: true },
+				noneServer: { url: openFake.url, prefix: "free", timeoutMs: 1_000, maxResultChars: 200, auth: "none" },
 			},
-		}),
+		},
+	});
+	const inlineDiscovered = await discoverMcp(effectiveServers([], bindingsInline), { agents: AGENTS, bindings: bindingsInline, dataDir: join(dir, "data-inline"), log });
+	check(
+		"inline + auth none: dois servers descobertos para beta",
+		inlineDiscovered.servers.length === 2 && inlineDiscovered.servers.every((entry) => entry.agents.every((scope) => scope.tools.length === TOOLS.length)),
+		JSON.stringify(inlineDiscovered.servers.map((entry) => [entry.server.name, entry.agents.map((s) => s.agent)])),
 	);
-	process.env.MCP_CONFIG = gateFile;
+	const freeServer = inlineDiscovered.servers.find((entry) => entry.server.name === "noneServer");
+	check("auth none: sem Authorization no server aberto", freeServer !== undefined && openFake.calls.echo === undefined, JSON.stringify(openFake.calls));
+	const inlinePlan = planMcpTools(inlineDiscovered, bindingsInline, new Set(), log);
+	const inlineExtension = createMcpExtension(inlinePlan, bindingsInline, log);
+	const freeTool = (inlineExtension.tools ?? []).find((entry) => entry.name === "free_echo") as Callable | undefined;
+	const freeResult = freeTool
+		? await freeTool.execute({ msg: "livre" }, { ...api, conversationId: "c-beta", snapshot: async () => ({ agents: { beta: "c-beta" } }) }, BACKGROUND_CONTEXT)
+		: undefined;
+	check(
+		"auth none: agente com binding executa sem credencial",
+		freeResult !== undefined && freeResult.isError !== true && freeResult.output[0]?.text.includes("echo: livre") === true,
+		freeResult?.output.map((item) => item.text).join("\n").slice(0, 120) ?? "",
+	);
+	// A server in the catalog + inline url override logs the override.
+	process.env.MCP_CONFIG = configFile;
+	const bindingsOverride = bindingsFrom(dir, "override", {
+		beta: { mcps: { fake: { url: openFake.url, token: "env:MCP_SMOKE_TOKEN" } } },
+	});
+	check(
+		"inline url sobrescreve o catálogo e loga",
+		bindingsOverride.beta?.fake?.server.url === openFake.url && logs.some((line) => line.includes("beta/fake") && line.includes("sobrescrevem o catálogo")),
+		`${bindingsOverride.beta?.fake?.server.url} | ${logs.filter((l) => l.includes("fake")).join(" | ")}`,
+	);
+	// Inline without url and not in the catalog is a boot error.
+	let inlineError = "";
+	try {
+		bindingsFrom(dir, "inline-missing", { beta: { mcps: { someServer: { token: "x" } } } });
+	} catch (error) {
+		inlineError = error instanceof Error ? error.message : String(error);
+	}
+	check("inline sem url e sem catálogo: erro no boot", inlineError.includes("someServer") && inlineError.includes("url"), inlineError);
+
+	// 10. Gate: discovery failed for one agent, the other discovers.
+	const callOnly = await startCallOnlyServer();
+	const gateCatalog = join(dir, "mcp-gate.json");
+	writeFileSync(gateCatalog, JSON.stringify({ servers: { gate: { url: callOnly.url, timeoutMs: 2_000 } } }));
+	process.env.MCP_CONFIG = gateCatalog;
+	const gateBindings = bindingsFrom(dir, "gate", {
+		beta: { mcps: { gate: { token: "env:MCP_SMOKE_TOKEN_B" } } },
+		gamma: { mcps: { gate: { token: "env:MCP_SMOKE_TOKEN" } } },
+	});
 	const gateDir = join(dir, "data-gate");
-	const gateDiscovered = await discoverMcp(loadMcpConfig(log), { agents: AGENTS, dataDir: gateDir, log });
+	const gateDiscovered = await discoverMcp(loadMcpConfig(log).servers, { agents: AGENTS, bindings: gateBindings, dataDir: gateDir, log });
 	check(
 		"gate: descoberta falha para uma agente com chave válida e a outra descobre",
-		gateDiscovered.servers.length === 1 && gateDiscovered.servers[0]?.agents.map((scope) => scope.agent).join(",") === "vierzehn",
+		gateDiscovered.servers.length === 1 && gateDiscovered.servers[0]?.agents.map((scope) => scope.agent).join(",") === "gamma",
 		JSON.stringify(gateDiscovered.servers.map((entry) => entry.agents.map((scope) => scope.agent))),
 	);
-	const gateExtension = createMcpExtension(planMcpTools(gateDiscovered, AGENTS, new Set(), log), log);
+	const gatePlan = planMcpTools(gateDiscovered, gateBindings, new Set(), log);
+	const gateExtension = createMcpExtension(gatePlan, gateBindings, log);
+	const gateApi = { snapshot: async () => ({ agents: { beta: "c-beta", gamma: "c-gamma" } }) };
 	const callGate = async (name: string, caller: string) => {
 		const tool = (gateExtension.tools ?? []).find((entry) => entry.name === name) as Callable | undefined;
 		if (!tool) throw new Error(`tool ${name} não registrada`);
-		const result = await tool.execute({}, { ...api, conversationId: caller }, BACKGROUND_CONTEXT);
+		const result = await tool.execute({}, { ...gateApi, conversationId: caller }, BACKGROUND_CONTEXT);
 		return { text: result.output.map((item) => item.text).join("\n"), isError: result.isError === true };
 	};
-	const gateDenied = await callGate(exposedName("gate", "echo"), "c-achtzehn");
+	const gateDenied = await callGate(exposedName("gate", "echo"), "c-beta");
 	check(
 		"gate: agente sem descoberta não executa tool que outra agente descobriu",
 		gateDenied.isError && gateDenied.text.includes("não está habilitada para esta agente") && Object.keys(callOnly.calls).length === 0,
@@ -687,7 +710,7 @@ async function main(): Promise<void> {
 		!/include|exclude|descobert/.test(gateDenied.text) && !gateDenied.text.includes(exposedName("gate", "write")),
 		gateDenied.text,
 	);
-	const gateAllowed = await callGate(exposedName("gate", "echo"), "c-vierzehn");
+	const gateAllowed = await callGate(exposedName("gate", "echo"), "c-gamma");
 	check(
 		"gate: agente com a tool no escopo descoberto não muda de comportamento",
 		!gateAllowed.isError && gateAllowed.text.includes("echo:") && callOnly.calls.echo === 1,
@@ -695,29 +718,19 @@ async function main(): Promise<void> {
 	);
 	await new Promise<void>((resolve) => callOnly.server.close(() => resolve()));
 
+	// 11. Hung server: boot budget per server; a 1-char token must not shred the diagnostics.
 	const hang = await startHangServer();
-	const hangFile = join(dir, "mcp-hang.json");
-	writeFileSync(
-		hangFile,
-		JSON.stringify({
-			servers: {
-				hang: {
-					url: hang.url,
-					timeoutMs: 60_000,
-					auth: { type: "bearer", tokens: { achtzehn: TOKEN_SHORT, vierzehn: "env:MCP_SMOKE_TOKEN" } },
-					agents: { achtzehn: {}, vierzehn: {} },
-				},
-			},
-		}),
-	);
-	process.env.MCP_CONFIG = hangFile;
+	const hangCatalog = join(dir, "mcp-hang.json");
+	writeFileSync(hangCatalog, JSON.stringify({ servers: { hang: { url: hang.url, timeoutMs: 60_000 } } }));
+	process.env.MCP_CONFIG = hangCatalog;
+	const hangBindings = bindingsFrom(dir, "hang", {
+		beta: { mcps: { hang: { token: TOKEN_SHORT } } },
+		gamma: { mcps: { hang: { token: "env:MCP_SMOKE_TOKEN" } } },
+	});
 	const startedAt = Date.now();
-	const hung = await discoverMcp(loadMcpConfig(log), { agents: AGENTS, dataDir, log });
+	const hung = await discoverMcp(loadMcpConfig(log).servers, { agents: AGENTS, bindings: hangBindings, dataDir, log });
 	const took = Date.now() - startedAt;
 	check("boot: server pendurado (2 agentes) custa ≤5,5s", hung.servers.length === 0 && took <= 5_500, `${took}ms`);
-	// MCP-9: o orçamento é um DEADLINE, não um valor fixo por tentativa. Chamada direta com 900 ms contra o server que
-	// aceita e nunca responde: a tentativa tem que morrer no orçamento (um sleep de 250 ms atravessando o deadline
-	// custaria mais uma tentativa inteira) e a mensagem tem que dizer que foi o orçamento, não "Request timed out".
 	const hangCfg = loadMcpConfig(log).servers[0];
 	const deadlineAt = Date.now();
 	let deadlineText = "";
@@ -735,11 +748,8 @@ async function main(): Promise<void> {
 		`${deadlineTook}ms | ${deadlineText}`,
 	);
 	await hang.close();
-	const shortLine = logs.filter((line) => line.includes("descoberta de achtzehn falhou")).at(-1) ?? "";
+	const shortLine = logs.filter((line) => line.includes("descoberta de beta falhou")).at(-1) ?? "";
 	check("erro: token curto não corrompe a mensagem", shortLine.length > 0 && !shortLine.includes("***"), shortLine);
-
-	// O log do caso pendurado (5000 ms de orçamento) tem que ser distinguível do caso de conexão recusada, que aparece
-	// mais abaixo com ECONNREFUSED na mesma posição da mensagem.
 	const bootDeadlineLine = logs.filter((line) => line.includes("descoberta de") && line.includes("falhou")).at(-1) ?? "";
 	check(
 		"deadline: pendurado loga \"excedeu 5000 ms\", não a mensagem de conexão",
@@ -747,11 +757,11 @@ async function main(): Promise<void> {
 		bootDeadlineLine,
 	);
 
-	// 6. Server down: fails fast, and the cache keeps the tools when the server asks for it.
-	process.env.MCP_CONFIG = configFile;
-	const cacheCfg = loadMcpConfig(log);
+	// 12. Server down: fails fast, and the cache keeps the tools when the server asks for it.
 	await new Promise<void>((resolve) => fake.server.close(() => resolve()));
-	const down = await discoverMcp(cacheCfg, { agents: AGENTS, dataDir, log });
+	process.env.MCP_CONFIG = configFile;
+	const bindingsCache = bindingsFrom(dir, "cache", { gamma: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN" } } } });
+	const down = await discoverMcp(cfg.servers, { agents: AGENTS, bindings: bindingsCache, dataDir, log });
 	check(
 		"server fora: descoberta falha sem derrubar o boot",
 		down.servers.length === 0 && logs.some((line) => line.includes("descoberta de") && line.includes("falhou")),
@@ -759,8 +769,6 @@ async function main(): Promise<void> {
 	);
 	const causeLine = logs.filter((line) => line.includes("descoberta de") && line.includes("falhou")).at(-1) ?? "";
 	check("erro: causa da conexão aparece (ECONNREFUSED na mensagem)", causeLine.includes("ECONNREFUSED"), causeLine);
-	// O caminho de erro já estourou com `ReferenceError: raw is not defined` dentro do próprio formatador: a falha de
-	// discovery tem que produzir LINHA, não exceção nem `undefined`.
 	const failureLines = logs.filter((line) => line.includes("descoberta de") && line.includes("falhou"));
 	check(
 		"erro: falha de discovery produz linha, sem ReferenceError/undefined",
@@ -768,25 +776,18 @@ async function main(): Promise<void> {
 		failureLines.join(" | "),
 	);
 
-	const fallbackFile = join(dir, "mcp-cache.json");
+	// Catalog with useCacheWhenDown + a catalog-only server nobody binds: skipped with a warning.
+	const fallbackCatalog = join(dir, "mcp-cache.json");
 	writeFileSync(
-		fallbackFile,
-		JSON.stringify({
-			servers: {
-				fake: {
-					url: fake.url,
-					useCacheWhenDown: true,
-					auth: { type: "bearer", tokens: { vierzehn: "env:MCP_SMOKE_TOKEN" } },
-					agents: { vierzehn: {} },
-				},
-			},
-		}),
+		fallbackCatalog,
+		JSON.stringify({ servers: { fake: { url: fake.url, useCacheWhenDown: true }, orfao: { url: "http://127.0.0.1:9/mcp" } } }),
 	);
-	process.env.MCP_CONFIG = fallbackFile;
-	const cached = await discoverMcp(loadMcpConfig(log), { agents: AGENTS, dataDir, log });
+	process.env.MCP_CONFIG = fallbackCatalog;
+	const bindingsFallback = bindingsFrom(dir, "fallback", { beta: { mcps: { fake: { token: "env:MCP_SMOKE_TOKEN" } } } });
+	const cached = await discoverMcp(loadMcpConfig(log).servers, { agents: AGENTS, bindings: bindingsFallback, dataDir, log });
 	check(
 		"useCacheWhenDown: tools do cache, por agente",
-		cached.servers[0]?.agents.every((scope) => scope.source === "cache" && scope.tools.length === TOOLS.length) === true,
+		cached.servers.length === 1 && cached.servers[0]?.agents.every((scope) => scope.source === "cache" && scope.tools.length === TOOLS.length) === true,
 		JSON.stringify(cached.servers.map((entry) => entry.agents.map((scope) => [scope.agent, scope.source, scope.tools.length]))),
 	);
 	check(
@@ -794,13 +795,13 @@ async function main(): Promise<void> {
 		cached.servers[0]?.agents.every((scope) => scope.tools.every((tool) => tool.description?.includes("lista de tools do cache"))) === true,
 		JSON.stringify(cached.servers[0]?.agents[0]?.tools[0]?.description),
 	);
+	check("catálogo: server sem nenhum binding é ignorado com aviso", logs.some((line) => line.includes("orfao") && line.includes("nenhum agente vinculado")), logs.join(" | "));
 
-	// (a) do MCP-8: tool servida do cache do próprio agente está no conjunto dela, logo continua executável — o erro
-	// tem que ser de rede, nunca o de escopo.
-	const cacheExecPlan = planMcpTools(cached, AGENTS, new Set(), log);
-	const cacheExecExtension = createMcpExtension(cacheExecPlan, log);
+	// Cached tools from the agent's own cache are still executable (network error, not a scope error).
+	const cacheExecPlan = planMcpTools(cached, bindingsFallback, new Set(), log);
+	const cacheExecExtension = createMcpExtension(cacheExecPlan, bindingsFallback, log);
 	const cacheExecTool = (cacheExecExtension.tools ?? []).find((entry) => entry.name === exposedName("fake", "echo")) as Callable | undefined;
-	const cacheExecOut = cacheExecTool ? await cacheExecTool.execute({}, { ...api, conversationId: "c-vierzehn" }, BACKGROUND_CONTEXT) : undefined;
+	const cacheExecOut = cacheExecTool ? await cacheExecTool.execute({}, { ...api, conversationId: "c-beta" }, BACKGROUND_CONTEXT) : undefined;
 	const cacheExecText = cacheExecOut?.output.map((item) => item.text).join("\n") ?? "";
 	check(
 		"cache: tool do cache continua executável (falha de rede, não de escopo)",
@@ -808,6 +809,7 @@ async function main(): Promise<void> {
 		cacheExecText.slice(0, 120),
 	);
 
+	await new Promise<void>((resolve) => openFake.server.close(() => resolve()));
 	console.log(`\n${failures === 0 ? "tudo ok" : `${failures} falha(s)`} — logs: ${logs.length} linhas`);
 	process.exit(failures === 0 ? 0 : 1);
 }

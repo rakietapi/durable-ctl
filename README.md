@@ -1,16 +1,67 @@
 # durable-ctl
 
-Quatro agentes (sechzehn, achtzehn, vierzehn, zwanzig) como conversas duráveis do
+Agentes configurados como conversas duráveis do
 [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable), em Ollama Cloud, falando pelo Discord.
 Tudo fica em `data/durable.sqlite`: parar o daemon (ou ele cair) não perde trabalho; o próximo `npm start` continua.
+
+Um agente existe se existir `agents/<nome>/SOUL.md`. Adicionar agente = criar pasta + reiniciar: nenhuma linha
+de código muda. Modelo, tools, MCP e política de segurança vêm de `config/agents.local.json` (e `.env` para segredos
+e infraestrutura).
 
 ## Rodar
 
 ```bash
-cp .env.example .env     # chave, modelos, bots
+npm run setup            # cria o(s) agente(s), TEAM.md e config/agents.local.json; tira agents/ do git
+cp .env.example .env     # chaves, modelos, bots
 npm run models           # modelos Ollama Cloud com tool calling
 npm start                # daemon
 ```
+
+O primeiro `npm run setup` é o caminho de um estado em branco: cria pelo menos um agente (`agents/<nome>/SOUL.md`),
+um `agents/TEAM.md` compartilhado e copia `config/agents.example.json` para `config/agents.local.json`. Depois disso
+`agents/` **sai do índice do git** (os arquivos ficam em disco): personas são conteúdo local, não versionado. Num clone
+novo, rode `npm run setup` de novo — os agentes preexistentes não voltam do git.
+
+## Configurar agentes
+
+`config/agents.local.json` (gitignored; exemplo versionado em `config/agents.example.json`) descreve cada agente:
+
+```json
+{
+  "defaults": { "thinking": "medium", "maxTurns": 100, "contextMaxTokens": 64000, "tools": { "include": ["*"], "exclude": [] } },
+  "agents": {
+    "<nome>": {
+      "description": "uma linha, usada no prompt da equipe",
+      "model": "ollama-cloud/glm-5.3",
+      "thinking": "high",
+      "cwd": "./workspace",
+      "discordToken": "${DISCORD_TOKEN_NOME}",
+      "maxTurns": 60,
+      "contextMaxTokens": 64000,
+      "guard": { "enabled": true, "readOnly": ["./references"], "restrictBash": true, "untrusted": true },
+      "tools": { "include": ["read", "write", "bash", "ask_agent", "recall", "remember", "forget"], "exclude": ["team_hold"] },
+      "mcps": { "mail": { "token": "${MCP_MAIL_TOKEN_NOME}", "include": ["list_messages"], "exclude": [] } }
+    }
+  }
+}
+```
+
+Precedência por campo: config do agente > config `defaults` > env específico (`AGENT_MODEL_<NOME>`, `MAX_TURNS_<NOME>`...)
+> env global (`DEFAULT_MODEL`, `MAX_TURNS`...) > default interno. Um agente descoberto sem entrada usa os defaults
+(todas as tools, sem MCP, sem guard). Uma entrada para agente inexistente (sem `SOUL.md`) falha no boot.
+
+- **`tools`**: lista (`["read", "bash"]`) ou `{ include, exclude }`. `include: []` = nenhuma tool; `include` ausente =
+  todas. `exclude` sempre vence. Globs `*`/`?` permitidos. Nome literal que não existe é **erro de boot** (typo);
+  glob que casa nada é warning. Tools de memória (`recall`/`remember`/`forget`) somem sem `DATABASE_URL` (warning).
+  Tools MCP **não** entram aqui — o pool é `mcps`.
+- **`mcps`**: cada chave é um server do `config/mcp.local.json` (ver seção MCP). Server fora do catálogo pode ser
+  definido inline (`url` obrigatória). `token` aceita `env:VAR`, `${VAR}` ou literal (nunca logado).
+- **`guard`**: `enabled: true` prende arquivos/bash ao scratchpad do agente. `GUARDED_AGENTS`/`GUARD_READONLY_<NOME>`
+  seguem funcionando como fallback, mas o caminho normal é a config.
+- **`model`**: `"provider/modelId"`; aceita `env:VAR`/`${VAR}`. Sem modelo em lugar nenhum, erro de boot. O daemon
+  tenta `DEFAULT_MODEL_FALLBACK` (do `.env`) quando o modelo configurado não existe.
+
+Mudanças de config valem **após reiniciar** o daemon; sem hot reload.
 
 ## Serviço (sobe sozinho e reinicia se cair)
 
@@ -20,8 +71,8 @@ npm run service:status
 npm run service:remove     # para e remove
 ```
 
-- **Windows**: tarefa agendada `durable-ctl` (`scripts/install-service.ps1`), sobe no login, janela oculta. Um laço
-  supervisor reinicia o daemon 60 s após qualquer saída com erro (o "reiniciar" do Agendador só cobre falha ao iniciar).
+- **Windows**: tarefa agendada (`scripts/install-service.ps1`), sobe no login, janela oculta. Um laço
+  supervisor reinicia o daemon 60 s após qualquer saída com erro.
 - **Linux**: systemd (`scripts/install-service.sh`). Padrão: serviço do usuário + `loginctl enable-linger` (sobe no
   boot, sem sudo). `-- --system` instala em `/etc/systemd/system` com `User=` atual. `Restart=on-failure`, SIGTERM
   encerra limpo.
@@ -31,16 +82,16 @@ npm run service:remove     # para e remove
 
 Só responde a `DISCORD_OWNER_ID` (+ `DISCORD_ALLOWED_USERS`), só em `DISCORD_GUILD_ID`.
 Cada mensagem chega à agente com quem escreveu: `[Discord] John, pela conta JT (@johntitor, id ...)`; o nome real
-vem de `DISCORD_PEOPLE=id:Nome`. A resposta final é um reply à sua mensagem. Uma agente recebe a mensagem quando:
-- é mencionada (`@vierzehn faz X`), ou
-- você responde (reply) a uma mensagem dela, ou
-- a mensagem está no canal dela (`DISCORD_CHANNEL_<NOME>`, opcional).
+vem de `DISCORD_PEOPLE=id:Nome`. A resposta final é um reply à sua mensagem. Um bot recebe a mensagem quando:
+- é mencionado (`@<agente> faz X`), ou
+- você responde (reply) a uma mensagem dele, ou
+- a mensagem está no canal dele (`DISCORD_CHANNEL_<NOME>`, opcional).
 
 Comandos (mencionando a agente): `!status`, `!stop` (pausa mecânica — ver "Época" abaixo), `!retoma`, `!reset` (contexto novo).
 Mensagem enquanto ela trabalha corrige o rumo da execução atual (steer).
 
-Ela responde no canal de onde veio o pedido. Delegações (`📨 → vierzehn: ...`) e agendamentos (`⏰`) aparecem
-no canal; a colega delegada responde no mesmo canal. `DISCORD_SHOW_TOOLS=1` mostra cada tool call.
+A resposta vai no canal de onde veio o pedido. Delegações (`📨 → <agente>: ...`) e agendamentos (`⏰`) aparecem
+no canal; a agente delegada responde no mesmo canal. `DISCORD_SHOW_TOOLS=1` mostra cada tool call.
 
 Cada bot precisa de **Message Content Intent** (Developer Portal › Bot › Privileged Gateway Intents).
 
@@ -83,50 +134,62 @@ npm run memory -- reembed                      # depois de trocar EMBED_MODEL/EM
 VPS: crie o banco, aponte `DATABASE_URL`/`EMBED_URL` e rode `npm start` (as migrations rodam sozinhas). Para levar as
 memórias: `pg_dump -t memories -t schema_version durable_ctl | psql <url-da-vps>`.
 
+**Cuidado com renomear pastas**: o nome da pasta em `agents/` é a identidade do agente. A conversa antiga fica
+vinculada ao nome no banco; renomear cria um "novo" agente e deixa a conversa anterior órfã (não é apagada).
+
 ## Ferramentas externas (MCP)
 
-Servidores [MCP](https://modelcontextprotocol.io) (Streamable HTTP + Bearer) entram como ferramentas nativas:
-cada tool vira `<prefix>_<tool>` e aparece para as agentes como qualquer outra. Configuração em
-`config/mcp.local.json` (ignorado pelo git; modelo em `config/mcp.example.json`, caminho alternativo via `MCP_CONFIG`):
+Servidores [MCP](https://modelcontextprotocol.io) (Streamable HTTP) entram como ferramentas nativas: cada tool vira
+`<prefix>_<tool>` e aparece para as agentes como qualquer outra.
+
+**Catálogo** — `config/mcp.local.json` (gitignored; modelo em `config/mcp.example.json`, caminho alternativo via
+`MCP_CONFIG`). Só transporte: url, prefixo, timeouts. O layout antigo (`auth.tokens`/`agents` no nível do server)
+é rejeitado com um erro de migração:
 
 ```json
-{
-  "servers": {
-    "<server>": {
-      "url": "http://127.0.0.1:8080/mcp",
-      "auth": { "type": "bearer", "tokens": { "<agente>": "env:MCP_<SERVER>_TOKEN_<AGENTE>" } },
-      "agents": { "<agente>": { "include": ["list_*", "get_*"], "exclude": [] } }
+{ "servers": { "mail": { "url": "http://127.0.0.1:8080/mcp", "prefix": "mail", "timeoutMs": 30000, "maxResultChars": 8000 } } }
+```
+
+**Bindings** — o acesso por agente mora em `config/agents.local.json`, em `agents.<nome>.mcps.<server>`, com o
+token (ou `auth: "none"`) e o escopo do próprio agente:
+
+```json
+"agents": {
+  "researcher": {
+    "mcps": {
+      "mail": { "token": "${MCP_MAIL_TOKEN}", "include": ["list_messages", "read_message"], "exclude": [] },
+      "publico": { "url": "http://127.0.0.1:9090/mcp", "auth": "none" }
     }
   }
 }
 ```
 
-- **Acesso é opt-in duas vezes**: a agente precisa de entrada em `agents` *e* de token (`env:VAR` ou literal).
-  Agente não citada não vê a tool. `include`/`exclude` aceitam `*`/`?`; `include` vazio = todas.
-- **Nome no filtro**: vale o nome cru do server (`send_message`) ou o exposto (`mail_send_message`) — os dois casam.
-  Filtro que não casa com tool nenhuma gera warning no boot (`include de <agente> não casou…`, com a lista de nomes
-  expostos): `include` errado esvaziaria o toolset e `exclude` errado deixaria a tool de escrita passar, em silêncio.
-- **Sem o arquivo, nada muda**: nenhuma descoberta, nenhuma tool extra.
-- **Descoberta é por agente**: uma `tools/list` por agente com o token dela, em paralelo, todas sob o mesmo teto
-  (`min(5s, timeoutMs)`); cada agente vê o que a *sua* chave enxerga, e `include`/`exclude` são avaliados contra
+- **Opt-in uma vez, por agente**: quem não tem binding não vê a tool. O mesmo server pode ter tokens e escopos
+  diferentes por agente; server público (`auth: "none"`) não manda `Authorization`. Binding com token declarado mas
+  não resolvido perde as tools daquele server (logado no boot).
+- **Include/exclude**: aceitam `*`/`?`; `include` vazio = todas as descobertas. Vale o nome cru do server
+  (`send_message`) ou o exposto (`mail_send_message`) — os dois casam. Filtro que não casa com tool nenhuma gera
+  warning no boot (com a lista de nomes crus; `include` errado esvaziaria o toolset e `exclude` errado deixaria a
+  tool de escrita passar, em silêncio).
+- **Descoberta é por agente**: uma `tools/list` por agente com a credencial dela, em paralelo, todas sob o mesmo
+  teto (`min(5s, timeoutMs)`); cada agente vê o que a *sua* chave enxerga, e `include`/`exclude` são avaliados contra
   essa lista — lista de um agente nunca é emprestada para outro. Ao modelo, a tool é exposta uma vez, pela união
   dos escopos (nome exposto igual para a mesma tool; nome igual para tools diferentes continua erro de boot).
 - **Boot não espera servidor**: teto de 5s por server para todas as tentativas de todos os agentes; servidor fora é
-  logado e descartado (`useCacheWhenDown: true` reaproveita `data/mcp-tools.json`, indexado por server **e por
-  agente**, guardando nomes, descrições, `inputSchema` e `annotations` — metadados públicos, os mesmos que a credencial
-  já devolve; nunca token nem hash). Cache que não pertence ao agente não é usado, e cache de versão antiga é
-  redescoberto, não migrado.
+  logado e descartado (`useCacheWhenDown: true` no catálogo reaproveita `data/mcp-tools.json`, indexado por server
+  **e por agente**, guardando nomes, descrições, `inputSchema` e `annotations` — metadados públicos, os mesmos que a
+  credencial já devolve; nunca token nem hash). Cache que não pertence ao agente não é usado, e cache de versão antiga
+  é redescoberto, não migrado.
 - **Tool servida do cache continua validando argumentos**: o `inputSchema` vai junto, então `required`/`enum`/`oneOf`
   valem igual, e `readOnlyHint` guardado decide o replay (`safe` só quando é `true`). A descrição ganha
   `(lista de tools do cache: pode estar desatualizada)` — aviso sobre a lista, não sobre os argumentos.
 - **Typo em `exclude` é fail-closed**: padrão de `exclude` que não casa nenhuma tool e está a distância de edição ≤ 2 do
   nome real é typo provável (`wirte` ≈ `write`; a métrica é Damerau OSA, então transposição de letras adjacentes custa
-  1 e `emial_send_message` ≈ `mail_send_message` fecha em 2), e esse caso falha ABERTO — deixaria a tool de escrita passar. Então
-  aquela agente fica **sem nenhuma tool deste server** e o log traz `exclude de <agente> parece typo: "<padrão>" ≈
-  "<nome real>" (distância N)`. A distância é medida nas duas formas do nome (cru e prefixado), porque o config é escrito
-  à mão: `emial_send_message` (typo no prefixo) também fecha. Exclusão de tool que o server não expõe mais (distância
-  grande) segue só como warning, e glob (`*_delete`) não entra na conta. Typo em `include` é só warning: include vazio
-  já significa "tudo".
+  1 e `emial_send_message` ≈ `mail_send_message` fecha em 2), e esse caso falha ABERTO — deixaria a tool de escrita
+  passar. Então aquela agente fica **sem nenhuma tool deste server** e o log traz `exclude de <agente> parece typo:
+  "<padrão>" ≈ "<nome real>" (distância N)`. A distância é medida nas duas formas do nome (cru e prefixado). Exclusão
+  de tool que o server não expõe mais (distância grande) segue só como warning, e glob (`*_delete`) não entra na conta.
+  Typo em `include` é só warning: include vazio já significa "tudo".
 - **Curadoria no plano E no execute**: o `include`/`exclude` decide o que aparece no prompt, e a mesma checagem roda
   de novo na hora da chamada — tool fora do escopo é erro (`não está habilitada para esta agente`), nunca execução,
   mesmo com o nome certo vindo de prompt velho, chamada direta ou mensagem de outra agente. Erro não revela a política.
@@ -135,29 +198,26 @@ cada tool vira `<prefix>_<tool>` e aparece para as agentes como qualquer outra. 
   gate não empresta lista). Tool servida do próprio cache está no conjunto dela e executa normalmente.
 - **Sem retry em `callTool`**: o protocolo não tem chave de idempotência; `listTools` é lido duas vezes, chamada nunca.
 - **Saída é dado, não instrução**: todo resultado vem delimitado por `<<<CONTEUDO_EXTERNO <server>/<tool>>>` …
-  `<<<FIM EXTERNO>>>` (instrução sutil não tem palavra-chave); se `findInjection` acusar, o bloco é precedido de
-  `⚠️ [guard]`. O corte em `maxResultChars` (8k) é aplicado ao corpo, então o delimitador de fechamento sempre fecha.
+  `<<<FIM EXTERNO>>>`; se `findInjection` acusar, o bloco é precedido de `⚠️ [guard]`. O corte em `maxResultChars`
+  (8k) é aplicado ao corpo, então o delimitador de fechamento sempre fecha.
 - **Uma linha de auditoria por chamada**: `[mcp] <agente> → <server>/<tool> ok|erro <N> chars <ms>ms` — sem
   argumentos, sem conteúdo.
 - **Toolset inflado avisa**: mais de 12 tools de um mesmo server para uma agente gera warning com a estimativa de
   tokens por request (não bloqueia: restrinja `include`/`exclude`).
-- **Token nunca é logado** (nem em erro de transporte) e não vai para o cache. Erro de conexão traz a causa do undici
-  (`fetch failed (ECONNREFUSED 127.0.0.1:1)`), até 3 níveis de `cause`: sem isso "servidor fora", "host errado" e "TLS
-  recusado" viram a mesma linha de log.
+- **Credencial nunca é logada** (nem em erro de transporte) e não vai para o cache. Erro de conexão traz a causa do
+  undici (`fetch failed (ECONNREFUSED 127.0.0.1:1)`), até 3 níveis de `cause`.
 
-`npm run mcp-smoke` testa tudo isso contra um servidor Streamable HTTP real em processo (Bearer, timeout, retry,
-truncamento, guard, auditoria, curadoria por agente, schema JSON (`required`/`enum`/`oneOf`), queda do
-servidor, orçamento de boot com servidor pendurado, escopos diferentes por chave, cache por agente com schema,
-typo em `exclude`, causa de conexão no log).
+`npm run mcp-smoke` testa tudo isso contra um servidor Streamable HTTP real em processo (bearer e `auth: "none"`,
+timeout, truncamento, guard, auditoria, curadoria por agente, schema JSON, queda do servidor, orçamento de boot com
+servidor pendurado, escopos diferentes por chave, cache por agente com schema, typo em `exclude`, inline e override).
 
-## Como "continuam fazendo"
+## Como continuam fazendo
 
 - `ask_agent(agent, message)`: task durável entrega o pedido, dorme até a resposta (sem segurar processo) e
   devolve `[resposta de X] ...` à remetente, que segue a partir daí.
 - `schedule(when, message)`: task dorme até a hora (`30m`, `2h`, ISO) e acorda a agente com `[lembrete agendado] ...`.
 - Mensagens recebidas com o daemon parado são buscadas no Discord ao subir (idempotente por id da mensagem).
-- `team_hold(agent|all, motivo)` / `team_resume(agent|all, motivo)`: as agentes também comandam pausas entre si
-  (ex.: a sechzehn trava a zwanzig quando ela entra em repetição).
+- `team_hold(agent|all, motivo)` / `team_resume(agent|all, motivo)`: as agentes também comandam pausas entre si.
 
 ## Época: pausa, retoma e portaria (fencing)
 
@@ -173,69 +233,69 @@ lógico que separa "antes" de "depois" de uma ordem de parar.
   `[X está em pausa (época N): '<motivo>' — pedido retido]`. O dono nunca é travado: pode falar com agente
   em pausa a qualquer momento.
 - **Retoma** incrementa a época e destrava. NÃO acorda ninguém: a colega fica ociosa até ter trabalho real.
-- **Aborto qualquer** (pausa, `!stop`, cascade de tarefas) retira o que estava enfileirado — substitui o
-  antigo `onAbort: "keep"`, que era exatamente o que permitia mensagens meia-hora-velhas virarem turnos novos.
+- **Aborto qualquer** (pausa, `!stop`, cascade de tarefas) retira o que estava enfileirado.
 
-Operar por Discord: `@zwanzig !stop` pausa, `@zwanzig !retoma` destrava, `!status` mostra a época/estado.
+Operar por Discord: `@<agente> !stop` pausa, `@<agente> !retoma` destrava, `!status` mostra a época/estado.
 Com o daemon parado: `npm run team:pausa -- <nome|all> "motivo"` e `npm run team:retoma -- <nome|all> "motivo"`
 (o CLI recusa se o daemon estiver de pé: use o Discord). Smoke determinístico do mecanismo, sem modelo:
 `npm run hold-smoke`.
 
 ## Arquivos
 
-- `agents/<nome>/SOUL.md` + `agents/TEAM.md`: personas; aplicadas a cada start.
-- `src/config.ts`: `AGENT_TOOLS` (ferramentas por agente).
-- `src/providers/ollama-cloud.ts`: provider pi-ai do Ollama Cloud.
-- `src/extensions/team.ts`: `ask_agent`, `schedule`; `src/extensions/web.ts`: `fetch_url`.
-- `src/mcp/client.ts`: cliente MCP (transporte, timeout, cache); `src/config/mcp.ts`: `config/mcp.local.json`.
-- `config/mcp.local.json`: servidores MCP e curadoria por agente (`config/mcp.example.json` como modelo).
-- `src/discord.ts`: gateway; `src/team.ts`: Harness + agentes; `src/main.ts`: daemon.
+- `agents/<nome>/SOUL.md` (+ `.md` extras) e `agents/TEAM.md`: prompts, aplicados a cada start. Não versionado.
+- `config/agents.local.json`: tools, modelo, MCP, guard e orçamento por agente (exemplo: `config/agents.example.json`).
+- `config/mcp.local.json`: catálogo de servidores MCP (exemplo: `config/mcp.example.json`).
+- `src/config/agents.ts`: descoberta de agentes e mescla config/env; `src/config/mcp.ts`: catálogo + bindings.
+- `src/mcp/client.ts`: cliente MCP (transporte, timeout, cache); `src/discord.ts`: gateway.
+- `src/team.ts`: Harness + descoberta/resolução das agentes; `src/main.ts`: daemon.
 
-Testes: `npm run smoke -- <modelo> <thinking>` (tool call + reabrir), `npm run team-smoke` (delegação ida e volta),
-`npm run files-smoke` (scratchpad + send_file), `npm run memory-smoke` (núcleo, recall, remember; banco descartável),
-`npm run mcp-smoke` (cliente MCP contra servidor local).
+Testes: `npm run agents-smoke` (descoberta + config, determinístico), `npm run mcp-smoke` (cliente MCP contra
+servidor local), `npm run guard-test` (política, sem modelo), `npm run hold-smoke` (época/portaria, sem modelo),
+`npm run smoke -- <modelo> <thinking>` (e2e), `npm run team-smoke`, `npm run files-smoke`, `npm run memory-smoke`.
 
 ## Economia de tokens
 
 O custo é dominado por reenviar contexto (cada requisição manda o histórico da conversa). Controles:
-- **Teto de contexto por agente** (`CONTEXT_MAX_TOKENS`, padrão 64k): acima dele o histórico antigo é resumido.
+- **Teto de contexto por agente** (`contextMaxTokens`, padrão 64k): acima dele o histórico antigo é resumido.
   Os modelos do Ollama Cloud têm janela de ~1M, então sem isso nada era compactado.
 - **Contexto novo por tarefa**: mensagem no Discord após `CONTEXT_IDLE_RESET_MIN` (45) min ociosa, com contexto > 8k,
   recomeça com uma nota de passagem (a última resposta); o resto fica no `recall` e no histórico. `!reset` força.
 - **`fetch_url`**: 12k caracteres por padrão (era 40k); com `find` devolve só os trechos relevantes (4k), filtrados
   localmente. Tira navegação, rodapés e comentários HTML.
-- **Limite de rodadas** (`MAX_TURNS_<NOME>`; 60 para achtzehn/sechzehn, 100 para vierzehn/zwanzig): proteção contra
-  loop, não controle de custo. Faltando 3 rodadas a agente é avisada para fechar (e de novo na última); se mesmo assim
-  bater no limite, o gateway pede um resumo do que foi feito, sem ferramentas. Nenhuma tarefa termina em silêncio.
+- **Limite de rodadas** (`maxTurns` por agente; padrão 100): proteção contra loop, não controle de custo. Faltando 3
+  rodadas a agente é avisada para fechar (e de novo na última); se mesmo assim bater no limite, o gateway pede um
+  resumo do que foi feito, sem ferramentas. Nenhuma tarefa termina em silêncio.
 
 `npm run usage` mostra o consumo real por agente (cache, contexto médio/máximo, o que cada tool despeja);
 `npm run context-smoke` testa compactação e reset; `npm run turns-smoke`, o aviso de fim de rodadas.
 
 ## Segurança (prompt injection)
 
-Agentes em `GUARDED_AGENTS` (padrão `achtzehn`, que lê a web) ficam sob política (`src/guard/`, aplicada por hooks):
+Agentes com `guard.enabled` na config ficam sob política (`src/guard/`, aplicada por hooks):
 
 | Camada | Força |
 |---|---|
-| `read`/`write`/`edit`/`send_file` só no scratchpad (+ `GUARD_READONLY_<NOME>`); caminho resolvido com `..` e symlinks | garantida |
+| `read`/`write`/`edit`/`send_file` só no scratchpad (+ `guard.readOnly`); caminho resolvido com `..` e symlinks | garantida |
 | `bash`: cwd no scratchpad; bloqueia caminhos fora, segredos (`.env`, `.ssh`, `auth.json`...), `git`/`ssh`/`node`/`pip`/shells, upload (POST, `-d`, `-F`), pipe para interpretador, ofuscação (`base64 -d`...), `env`; inspeciona `python -c`, heredocs e scripts `.py` | obstáculo (regex) |
 | Ambiente do shell sem as variáveis do `.env` | garantida |
-| Saídas de `fetch_url`/`bash`/`read` com padrões de injeção recebem aviso `⚠️ [guard]`; `fetch_url` delimita conteúdo externo | reduz risco |
+| Saídas de `fetch_url`/`bash`/`read` com padrões de injeção recebem aviso `⚠️ [guard]`; conteúdo externo delimitado | reduz risco |
 | Agente protegida não grava no núcleo da memória nem memória com padrão de injeção | garantida |
 | `TEAM.md`: pedido de colega não autoriza ação destrutiva, deploy, segredos ou envio de dados | comportamento |
 
 Regex num shell não é sandbox: um caminho montado em variável escapa (`npm run guard-test` lista as lacunas conhecidas).
 A fronteira real para o `bash` é um container/namespace com só o scratchpad montado.
 
-`npm run guard-test` (política, sem modelo) e `npm run guard-smoke` (achtzehn com anexo envenenado).
+`npm run guard-test` (política, sem modelo) e `npm run guard-smoke` (agente guardada com anexo envenenado).
 
 ## Dados privados
 
 Nada pessoal fica versionado. O que é seu vive em arquivos ignorados pelo git:
 - `.env`: tokens, ids, `DISCORD_PEOPLE` (quem é quem).
+- `agents/`: personas (SOUL.md, TEAM.md) — locais desde o primeiro `npm run setup`.
+- `config/agents.local.json` e `config/mcp.local.json`: config real (com tokens referenciados como `${VAR}`).
 - `config/core-seed.local.json`: núcleo inicial da memória (`npm run memory -- seed-core`); modelo em `config/core-seed.example.json`.
 - `config/private-terms.local.txt`: termos que nunca podem ir para o repositório (nomes, ids, domínios).
-- `data/`: conversas, scratchpad, outbox; e a memória fica no Postgres.
+- `data/`: conversas, scratchpad, outbox; a memória fica no Postgres.
 
 Antes de publicar: `npm run check:private` (falha se algum arquivo publicável contém um termo privado).
 Os smoke tests usam uma identidade fictícia (`src/cli/fixtures.ts`).

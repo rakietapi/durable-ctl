@@ -8,7 +8,6 @@ import {
 	hookTask,
 	LiveDoc,
 } from "@earendil-works/pi-durable";
-import { config } from "../config.ts";
 import { Roster } from "./team.ts";
 
 /** Rounds left when the agent is told to wrap up, and when it gets the last call. */
@@ -69,26 +68,28 @@ const WrapUpTask = defineTask<WrapUpInput, { phase: "steer" }, null>({
 /** Runs already warned (conversation:first entry), so a run is told once. */
 const warned = new Set<string>();
 
-export const BudgetTools = defineExtension({
-	name: "budget",
-	tasks: [WrapUpTask],
-	hooks: [
-		hook(GenerationTask, {
-			afterTools: async (_assistant, _results, api, context) => {
-				const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
-				if (!run) return undefined;
-				const roster = (await api.snapshot(Roster, context))?.agents ?? {};
-				const agent = Object.entries(roster).find(([, id]) => id === api.conversationId)?.[0];
-				if (!agent) return undefined;
-				const max = config.maxTurnsOf(agent);
-				const remaining = max - run.turns;
-				// Two notices per run: the wrap-up, then the last call.
-				const level = remaining <= LAST_CALL_AT ? "last" : remaining <= WRAP_UP_AT ? "wrap" : undefined;
-				const key = `${api.conversationId}:${run.first ?? run.taskId}:${level}`;
-				if (!level || remaining <= 0 || warned.has(key)) return undefined;
-				warned.add(key);
-				return { tasks: [hookTask(WrapUpTask, { remaining, max })] };
-			},
-		}),
-	],
-});
+export function createBudgetExtension(maxTurnsOf: (agent: string) => number) {
+	return defineExtension({
+		name: "budget",
+		tasks: [WrapUpTask],
+		hooks: [
+			hook(GenerationTask, {
+				afterTools: async (_assistant, _results, api, context) => {
+					const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
+					if (!run) return undefined;
+					const roster = (await api.snapshot(Roster, context))?.agents ?? {};
+					const agent = Object.entries(roster).find(([, id]) => id === api.conversationId)?.[0];
+					if (!agent) return undefined;
+					const max = maxTurnsOf(agent);
+					const remaining = max - run.turns;
+					// Two notices per run: the wrap-up, then the last call.
+					const level = remaining <= LAST_CALL_AT ? "last" : remaining <= WRAP_UP_AT ? "wrap" : undefined;
+					const key = `${api.conversationId}:${run.first ?? run.taskId}:${level}`;
+					if (!level || remaining <= 0 || warned.has(key)) return undefined;
+					warned.add(key);
+					return { tasks: [hookTask(WrapUpTask, { remaining, max })] };
+				},
+			}),
+		],
+	});
+}

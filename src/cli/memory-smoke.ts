@@ -32,11 +32,12 @@ await memory.remember({
 	topic: "app-exemplo deploy",
 	source: "test",
 });
-const achtzehn = team.agents.get("achtzehn")!.conversation;
+const [firstName] = [...team.agents.keys()];
+const agentConv = team.agents.get(firstName!)!.conversation;
 
 const ask = async (content: string) => {
-	const settled = await (await achtzehn.submit({ type: "input", content }, context)).wait(context);
-	const page = await achtzehn.entries({}, 12, undefined, context);
+	const settled = await (await agentConv.submit({ type: "input", content }, context)).wait(context);
+	const page = await agentConv.entries({}, 12, undefined, context);
 	const calls = [...page.items]
 		.reverse()
 		.flatMap((e): unknown[] => (e.model?.[0]?.role === "assistant" ? e.model[0].content : []))

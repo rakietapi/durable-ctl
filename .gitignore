@@ -5,3 +5,4 @@ data/
 tools/python/
 config/*.local.json
 config/*.local.txt
+agents/

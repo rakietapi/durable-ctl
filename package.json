@@ -14,6 +14,7 @@
     "files-smoke": "node src/cli/files-smoke.ts",
     "memory": "node src/cli/memory.ts",
     "memory-smoke": "node src/cli/memory-smoke.ts",
+    "setup": "node scripts/setup-agents.mjs",
     "setup:tools": "node scripts/setup-tools.mjs",
     "check:private": "node scripts/check-private.mjs",
     "service:install": "node scripts/service.mjs install",
@@ -24,7 +25,8 @@
     "usage": "node src/cli/usage-report.ts",
     "context-smoke": "node src/cli/context-smoke.ts",
     "turns-smoke": "node src/cli/turns-smoke.ts",
-    "mcp-smoke": "node src/cli/mcp-smoke.ts"
+    "mcp-smoke": "node src/cli/mcp-smoke.ts",
+    "agents-smoke": "node src/cli/agents-smoke.ts"
   },
   "keywords": [],
   "author": "",

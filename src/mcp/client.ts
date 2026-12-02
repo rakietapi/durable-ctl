@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkExcludeTypo, MCP_DISCOVERY_TIMEOUT_MS, tokenOf, type McpConfig, type McpServerConfig } from "../config/mcp.ts";
+import { checkExcludeTypo, MCP_DISCOVERY_TIMEOUT_MS, type McpBindings, type McpServerDefinition } from "../config/mcp.ts";
 
 export const MCP_CLIENT_NAME = "durable-ctl";
 
@@ -20,7 +20,7 @@ export type McpCallResult = Awaited<ReturnType<Client["callTool"]>>;
 /** What one agent may see of one server. Scopes are per agent: with a per-agent API key the gateway may expose a
  * different tool list to each mailbox, so the list is never shared between agents. */
 export type AgentTools = { agent: string; tools: McpTool[]; source: "live" | "cache" };
-export type ServerTools = { server: McpServerConfig; agents: AgentTools[] };
+export type ServerTools = { server: McpServerDefinition; agents: AgentTools[] };
 export type Discovery = { servers: ServerTools[] };
 
 type Log = (line: string) => void;
@@ -61,13 +61,16 @@ function causeOf(error: unknown, base: string): string {
  * timers: they reject the pending request but leave the socket open, so a server that accepts the connection and never
  * answers overshoots the budget (measured: 5540 ms for a 5000 ms budget). The transport overwrites `requestInit.signal`
  * with its own controller, so the deadline has to come in through a wrapped `fetch`. */
-function transportOf(server: McpServerConfig, token: string, deadline: AbortSignal): StreamableHTTPClientTransport {
+function transportOf(server: McpServerDefinition, token: string | undefined, deadline: AbortSignal): StreamableHTTPClientTransport {
 	const fetchWithDeadline: typeof fetch = (input, init) => {
 		const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
 		return fetch(input, { ...init, signal });
 	};
+	// No credential (server with auth: "none"): no Authorization header at all.
+	const headers: Record<string, string> = { Accept: "application/json, text/event-stream" };
+	if (token) headers.Authorization = `Bearer ${token}`;
 	return new StreamableHTTPClientTransport(new URL(server.url), {
-		requestInit: { headers: { Authorization: `Bearer ${token}`, Accept: "application/json, text/event-stream" } },
+		requestInit: { headers },
 		fetch: fetchWithDeadline,
 		reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 0, maxReconnectionDelay: 0, reconnectionDelayGrowFactor: 1 },
 	});
@@ -76,7 +79,7 @@ function transportOf(server: McpServerConfig, token: string, deadline: AbortSign
 /** `deadlineAt` is an absolute instant (`Date.now()`-based), not a duration: every request of the attempt — connect,
  * `tools/list`, each page — computes its own remaining time from the SAME deadline, so a slow first request cannot
  * extend the budget of the next one. */
-async function withClient<T>(server: McpServerConfig, token: string, deadlineAt: number, run: (client: Client) => Promise<T>): Promise<T> {
+async function withClient<T>(server: McpServerDefinition, token: string | undefined, deadlineAt: number, run: (client: Client) => Promise<T>): Promise<T> {
 	const client = new Client({ name: MCP_CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
 	const deadline = AbortSignal.timeout(Math.max(1, deadlineAt - Date.now()));
 	try {
@@ -97,7 +100,7 @@ const RETRY_PAUSE_MS = 250;
 /** `tools/list`, following `nextCursor` (capped), with one retry: a read is safe to repeat.
  * `budgetMs` is a deadline for BOTH attempts plus the pause between them: the boot waits at most this long for one
  * server/agent, whether it answers slowly, hangs, or fails twice. */
-export async function listTools(server: McpServerConfig, token: string, budgetMs = server.timeoutMs): Promise<McpTool[]> {
+export async function listTools(server: McpServerDefinition, token: string | undefined, budgetMs = server.timeoutMs): Promise<McpTool[]> {
 	const deadline = Date.now() + budgetMs;
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -137,7 +140,7 @@ function isDeadlineError(error: unknown): boolean {
 }
 
 /** One `tools/call`. No retry, by design: the protocol offers no idempotency guarantee. */
-export async function callTool(server: McpServerConfig, token: string, tool: string, args: Record<string, unknown>): Promise<McpCallResult> {
+export async function callTool(server: McpServerDefinition, token: string | undefined, tool: string, args: Record<string, unknown>): Promise<McpCallResult> {
 	try {
 		return await withClient(server, token, Date.now() + server.timeoutMs, (client) =>
 			client.callTool({ name: tool, arguments: args }, undefined, { timeout: server.timeoutMs, maxTotalTimeout: server.timeoutMs }),
@@ -222,32 +225,38 @@ function fromCache(entry: CachedTools): McpTool[] {
 }
 
 /**
- * Lists the tools of every configured server, PER AGENT: one discovery per agent with a resolved token, in parallel, and
- * all of a server's attempts under a single `min(MCP_DISCOVERY_TIMEOUT_MS, server.timeoutMs)` deadline. A server whose
- * agents all fail is dropped (or served from each agent's own cached list when the server asked for that): the daemon
- * boots with whatever answered, and never lends one agent's tool list to another.
+ * Lists the tools of every configured server, PER AGENT: one discovery per agent with its own credential, in parallel,
+ * and all of a server's attempts under a single `min(MCP_DISCOVERY_TIMEOUT_MS, server.timeoutMs)` deadline. A server
+ * whose callers all fail is dropped (or served from each agent's own cached list when the server asked for that).
  */
-export async function discoverMcp(cfg: McpConfig, options: { agents: readonly string[]; dataDir: string; log: Log }): Promise<Discovery> {
-	if (cfg.servers.length === 0) return { servers: [] };
-	const { agents, dataDir, log } = options;
+export async function discoverMcp(
+	servers: readonly McpServerDefinition[],
+	options: { agents: readonly string[]; bindings: McpBindings; dataDir: string; log: Log },
+): Promise<Discovery> {
+	if (servers.length === 0) return { servers: [] };
+	const { agents, bindings, dataDir, log } = options;
 	const cache = readCache(dataDir);
 
 	const found = await Promise.all(
-		cfg.servers.map(async (server): Promise<ServerTools | undefined> => {
-			const callers = agents.filter((agent) => tokenOf(server, agent));
+		servers.map(async (server): Promise<ServerTools | undefined> => {
+			const callers = agents.filter((agent) => bindings[agent]?.[server.name] !== undefined);
 			if (callers.length === 0) {
-				log(`[mcp] ${server.name}: nenhum agente com token, tools omitidas`);
+				log(`[mcp] ${server.name}: nenhum agente vinculado, tools omitidas`);
 				return undefined;
 			}
 			// Per server, not global: a server with a long `timeoutMs` still gets its discovery capped at the boot budget.
 			const budget = Math.min(MCP_DISCOVERY_TIMEOUT_MS, server.timeoutMs);
 			const scopes = await Promise.all(
 				callers.map(async (agent): Promise<AgentTools | undefined> => {
-					const token = tokenOf(server, agent);
-					if (!token) return undefined;
+					const binding = bindings[agent]![server.name]!;
+					const token = binding.access.token;
+					if (server.auth !== "none" && !token) {
+						log(`[mcp] ${server.name}: ${agent} sem credencial, tools omitidas`);
+						return undefined;
+					}
 					try {
 						const tools = await listTools(server, token, budget);
-						checkExcludeTypo(server, agent, tools.map((tool) => tool.name), log);
+						checkExcludeTypo(server, binding.access, agent, tools.map((tool) => tool.name), log);
 						log(`[mcp] ${server.name}: ${tools.length} tools descobertas para ${agent}`);
 						const entry = (cache[server.name] ??= { url: server.url, agents: {} });
 						entry.url = server.url;
@@ -266,7 +275,7 @@ export async function discoverMcp(cfg: McpConfig, options: { agents: readonly st
 						const cached = cache[server.name];
 						const own = cached && cached.url === server.url ? cached.agents[agent] : undefined;
 						if (!server.useCacheWhenDown || !own || own.tools.length === 0) return undefined;
-						checkExcludeTypo(server, agent, own.tools.map((tool) => tool.name), log);
+						checkExcludeTypo(server, binding.access, agent, own.tools.map((tool) => tool.name), log);
 						log(`[mcp] ${server.name}: ${own.tools.length} tools do cache de ${agent} (${own.checkedAt})`);
 						return { agent, tools: fromCache(own), source: "cache" };
 					}

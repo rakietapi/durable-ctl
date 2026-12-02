@@ -21,7 +21,7 @@ const MAX_MESSAGE = 1900;
 
 // ─── Cursor file: what was already posted / seen, so restarts neither repeat nor miss ───
 
-type Cursors = { posted: Partial<Record<AgentName, number>>; seen: Record<string, string> };
+type Cursors = { posted: Record<string, number>; seen: Record<string, string> };
 
 class CursorFile {
 	#path: string;
@@ -93,7 +93,7 @@ export async function startDiscord(team: Team, log: (line: string) => void = con
 
 	for (const [name, agent] of team.agents) {
 		if (!agent.config.token) {
-			log(`[discord] ${name}: sem DISCORD_TOKEN_${name.toUpperCase()}, bot desativado`);
+			log(`[discord] ${name}: sem credencial (discordToken na config ou DISCORD_TOKEN_${name.toUpperCase()}), bot desativado`);
 			continue;
 		}
 		const client = new Client({
@@ -271,7 +271,7 @@ export async function startDiscord(team: Team, log: (line: string) => void = con
 
 		// ── Catch up on messages sent while the daemon was down ──
 		client.once(Events.ClientReady, async (ready) => {
-			log(`[discord] ${name}: conectada como ${ready.user.tag}`);
+			log(`[discord] ${name}: online como ${ready.user.tag}`);
 			const prefix = `${name}:`;
 			const channels = Object.keys(cursors.data.seen).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length));
 			for (const id of channels) {

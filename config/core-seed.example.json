@@ -17,8 +17,8 @@
 	},
 	{
 		"topic": "git",
-		"agent": "vierzehn",
+		"agent": "coder",
 		"coreScope": "agent",
-		"content": "Todo commit seu leva o trailer `Co-authored-by: vierzehn-bot <349602228+vierzehn414@users.noreply.github.com>`."
+		"content": "Todo commit seu leva o trailer `Co-authored-by: <bot> <id+bot@users.noreply.github.com>`."
 	}
 ]

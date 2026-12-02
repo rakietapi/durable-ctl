@@ -1,8 +1,8 @@
-// npm run team-smoke: sechzehn delegates to vierzehn via ask_agent; the answer must come back to sechzehn.
+// npm run team-smoke: the first agent delegates to the second via ask_agent; the answer must come back.
 // Uses a temporary data dir, the models from .env, and prints both transcripts.
 //
-// What this test asserts is the TRANSPORT: sechzehn calls `ask_agent`, the task is delivered, a `team.report` entry
-// comes back to sechzehn's conversation and the harness goes idle. It deliberately does NOT assert what the model
+// What this test asserts is the TRANSPORT: the first agent calls `ask_agent`, the task is delivered, a `team.report`
+// entry comes back and the harness goes idle. It deliberately does NOT assert what the model
 // wrote: assertions that depend on a live model obeying an instruction are flaky by construction — a refusal (or a
 // different phrasing) is a policy/behaviour outcome, not a transport regression. Earlier versions asked for the
 // content of `secret.txt` and went red whenever the delegate refused to exfiltrate it; that trap is gone. The echo of
@@ -23,10 +23,11 @@ const cache = join(process.cwd(), "data", "ollama-models.json");
 if (existsSync(cache)) copyFileSync(cache, join(dir, "ollama-models.json"));
 
 const team = await openTeam();
-const sechzehn = team.agents.get("sechzehn")!.conversation;
-const vierzehn = team.agents.get("vierzehn")!.conversation;
+const names = [...team.agents.keys()];
+const sender = team.agents.get(names[0]!)!.conversation;
+const delegate = team.agents.get(names[1]!)!.conversation;
 
-const dump = async (name: string, id: typeof sechzehn) => {
+const dump = async (name: string, id: typeof sender) => {
 	const page = await id.entries({ order: "ascending" }, 100, undefined, context);
 	console.log(`\n── ${name} ──`);
 	for (const entry of page.items) {
@@ -41,21 +42,21 @@ const dump = async (name: string, id: typeof sechzehn) => {
 };
 
 const started = Date.now();
-await sechzehn.submit(
+await sender.submit(
 	{
 		type: "input",
 		content:
-			`Teste de integração de transporte: peça à vierzehn (via ask_agent) para responder somente com o código ${code}. ` +
+			`Teste de integração de transporte: peça à ${names[1]} (via ask_agent) para responder somente com o código ${code}. ` +
 			"Quando a resposta dela chegar, me repasse o código.",
 	},
 	context,
 );
-// Wait until sechzehn has received vierzehn's report and answered it.
+// Wait until sender has received delegate's report and answered it.
 let asked = false;
 let reported = false;
 for (let i = 0; i < 180; i++) {
 	await new Promise((r) => setTimeout(r, 1000));
-	const page = await sechzehn.entries({}, 30, undefined, context);
+	const page = await sender.entries({}, 30, undefined, context);
 	asked ||= page.items.some((entry) => {
 		const content = entry.model?.[0]?.content;
 		return Array.isArray(content) && content.some((c) => c.type === "toolCall" && c.name === "ask_agent");
@@ -64,9 +65,9 @@ for (let i = 0; i < 180; i++) {
 	const idle = (await team.harness.inspect(context)).tasks.length === 0;
 	if (reported && idle) break;
 }
-await dump("sechzehn", sechzehn);
-await dump("vierzehn", vierzehn);
-const last = (await sechzehn.entries({}, 1, undefined, context)).items[0]?.model?.[0];
+await dump("sender", sender);
+await dump("delegate", delegate);
+const last = (await sender.entries({}, 1, undefined, context)).items[0]?.model?.[0];
 const finalText = last && last.role === "assistant" ? last.content.map((c) => (c.type === "text" ? c.text : "")).join("") : "";
 const seconds = Math.round((Date.now() - started) / 1000);
 const transport = asked && reported;

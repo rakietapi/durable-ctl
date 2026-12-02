@@ -13,7 +13,7 @@ import { openTeam } from "../team.ts";
 const [mode, nameArg, ...rest] = process.argv.slice(2);
 const reason = rest.join(" ").trim() || "(sem motivo)";
 if ((mode !== "pausa" && mode !== "retoma") || !nameArg) {
-	console.error(`uso: node src/cli/team-hold.ts <pausa|retoma> <sechzehn|achtzehn|vierzehn|zwanzig|all> "motivo"`);
+	console.error(`uso: node src/cli/team-hold.ts <pausa|retoma> <nome-do-agente|all> "motivo"`);
 	process.exit(2);
 }
 
@@ -40,7 +40,7 @@ if (existsSync(pidPath)) {
 const team = await openTeam();
 const wanted = nameArg.toLowerCase();
 const names: string[] = wanted === "all" ? [...team.agents.keys()] : [wanted];
-const by = `cli (${process.env.USER ?? "ighor"})`;
+const by = `cli (${process.env.USER ?? "user"})`;
 for (const name of names) {
 	const agent = team.agents.get(name as AgentName);
 	if (!agent) {

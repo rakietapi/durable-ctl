@@ -52,7 +52,7 @@ export function createGuardExtension(policies: ReadonlyMap<string, { policy: Age
 						return verdict.ok ? undefined : block(verdict.reason);
 					}
 					if (call.name === "remember" && policy.untrusted) {
-						if (args.core === true) return block("agente que lida com conteúdo externo não grava no núcleo da memória; peça à sechzehn");
+						if (args.core === true) return block("agente que lida com conteúdo externo não grava no núcleo da memória; peça a um agente sem restrição ou ao dono");
 						const hits = findInjection(`${String(args.content ?? "")}\n${String(args.topic ?? "")}`);
 						if (hits.length) return block(`memória com padrão de injeção (${hits.join(", ")})`);
 					}

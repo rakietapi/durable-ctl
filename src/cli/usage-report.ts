@@ -6,10 +6,10 @@ import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, type JsonObject, UsageDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { AGENT_NAMES, AGENT_TOOLS, config } from "../config.ts";
+import { config, discoverAgents, loadAgentsFile, resolveAgentSettings } from "../config.ts";
 import { FileTools } from "../extensions/files.ts";
 import { createMemoryExtension } from "../extensions/memory.ts";
-import { Roster, TeamTools } from "../extensions/team.ts";
+import { createTeamTools, Roster } from "../extensions/team.ts";
 import { WebTools } from "../extensions/web.ts";
 import type { MemoryStore } from "../memory/store.ts";
 
@@ -17,8 +17,17 @@ const CHARS_PER_TOKEN = 3.6; // rough, mixed pt-BR/JSON; only for sizes the prov
 const k = (n: number) => (n >= 10_000 ? `${(n / 1000).toFixed(0)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n)));
 const pct = (a: number, b: number) => (b ? `${Math.round((100 * a) / b)}%` : "-");
 
+const agentNames = discoverAgents();
+const agentsFile = loadAgentsFile();
+
 // Tool definitions sent with every request (schema + description), per agent.
-const extensions = [CodingTools, WebTools, TeamTools, FileTools, createMemoryExtension({} as MemoryStore, () => {})];
+const extensions = [
+	CodingTools,
+	WebTools,
+	createTeamTools(agentNames),
+	FileTools,
+	createMemoryExtension({} as MemoryStore, () => {}),
+];
 const toolSize = new Map<string, number>();
 for (const ext of extensions) {
 	for (const tool of ext.tools ?? []) {
@@ -38,7 +47,7 @@ const summary: Row[] = [];
 const toolRows: Row[] = [];
 const totals = { input: 0, cacheRead: 0, output: 0, requests: 0 };
 
-for (const name of AGENT_NAMES) {
+for (const name of agentNames) {
 	const id = roster[name];
 	const conversation = id ? await harness.conversation(id, context) : undefined;
 	if (!conversation) continue;
@@ -80,7 +89,10 @@ for (const name of AGENT_NAMES) {
 		}
 	}
 	const usageDoc = await harness.snapshot(UsageDoc, conversation.id, context);
-	const fixedTools = AGENT_TOOLS[name].reduce((n, t) => n + (toolSize.get(t) ?? 0), 0);
+	const wanted = resolveAgentSettings(name, agentsFile).tools;
+	const fixedTools = wanted.include
+		.filter((tool) => tool !== "*" && !wanted.exclude.includes(tool))
+		.reduce((n, tool) => n + (toolSize.get(tool) ?? 0), 0);
 	totals.input += input;
 	totals.cacheRead += cacheRead;
 	totals.output += output;
@@ -116,6 +128,12 @@ console.log(
 );
 console.log("── Tamanho das definições de tools (enviadas em toda requisição)");
 console.table(
-	[...toolSize].sort((a, b) => b[1] - a[1]).map(([tool, chars]) => ({ tool, "tokens≈": k(chars / CHARS_PER_TOKEN), agentes: AGENT_NAMES.filter((a) => AGENT_TOOLS[a].includes(tool)).length })),
+	[...toolSize]
+		.sort((a, b) => b[1] - a[1])
+		.map(([tool, chars]) => ({
+			tool,
+			"tokens≈": k(chars / CHARS_PER_TOKEN),
+			agentes: agentNames.filter((name) => resolveAgentSettings(name, agentsFile).tools.include.includes(tool)).length,
+		})),
 );
 await harness.close(context);

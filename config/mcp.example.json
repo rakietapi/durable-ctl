@@ -1,16 +1,11 @@
 {
-  "servers": {
-    "exemplo": {
-      "url": "http://127.0.0.1:8080/mcp",
-      "auth": {
-        "type": "bearer",
-        "tokens": {
-          "<agente>": "env:MCP_EXEMPLO_TOKEN_<AGENTE>"
-        }
-      },
-      "agents": {
-        "<agente>": { "include": ["list_*", "get_*"] }
-      }
-    }
-  }
+	"servers": {
+		"exemplo": {
+			"url": "http://127.0.0.1:8080/mcp",
+			"prefix": "exemplo",
+			"timeoutMs": 30000,
+			"maxResultChars": 8000,
+			"useCacheWhenDown": true
+		}
+	}
 }

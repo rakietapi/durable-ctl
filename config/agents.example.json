@@ -1,0 +1,60 @@
+{
+	"defaults": {
+		"thinking": "medium",
+		"maxTurns": 100,
+		"contextMaxTokens": 64000,
+		"tools": { "include": ["*"], "exclude": [] }
+	},
+	"agents": {
+		"architect": {
+			"description": "Arquitetura, planejamento e orquestração",
+			"model": "ollama-cloud/glm-5.3",
+			"thinking": "high",
+			"maxTurns": 60,
+			"guard": { "enabled": false },
+			"tools": {
+				"include": ["read", "write", "fetch_url", "ask_agent", "team_hold", "team_resume", "schedule", "send_file", "recall", "remember", "forget"],
+				"exclude": []
+			},
+			"mcps": {}
+		},
+		"researcher": {
+			"description": "Pesquisa, validação de fatos e documentação",
+			"model": "ollama-cloud/kimi-k3",
+			"thinking": "low",
+			"guard": { "enabled": true, "restrictBash": true, "untrusted": true, "readOnly": ["./references"] },
+			"tools": {
+				"include": ["read", "write", "edit", "bash", "fetch_url", "ask_agent", "team_hold", "team_resume", "schedule", "send_file", "recall", "remember", "forget"],
+				"exclude": []
+			},
+			"mcps": {
+				"mail": {
+					"token": "env:MCP_MAIL_TOKEN_RESEARCHER",
+					"include": ["get_mailbox_info", "list_messages", "read_message", "get_attachment", "mark_message", "send_message", "reply_message"],
+					"exclude": []
+				}
+			}
+		},
+		"coder": {
+			"description": "Implementação de código",
+			"tools": {
+				"include": ["read", "write", "edit", "bash", "ask_agent", "team_hold", "team_resume", "schedule", "send_file", "recall", "remember", "forget"],
+				"exclude": []
+			},
+			"mcps": {
+				"servidor-livre": {
+					"url": "http://127.0.0.1:9090/mcp",
+					"prefix": "livre",
+					"auth": "none",
+					"include": ["list_*", "get_*"]
+				}
+			}
+		},
+		"reviewer": {
+			"description": "Testes e validação do que o coder implementa",
+			"thinking": "medium",
+			"contextMaxTokens": 96000,
+			"tools": { "include": ["*"], "exclude": ["team_hold"] }
+		}
+	}
+}

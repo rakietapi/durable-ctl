@@ -1,4 +1,4 @@
-// durable-ctl daemon: the four agents as durable conversations, driven over Discord.
+// durable-ctl daemon: the configured agents as durable conversations, driven over Discord.
 import { config } from "./config.ts";
 import { startDiscord } from "./discord.ts";
 import { acquireDaemonLock } from "./lock.ts";
