@@ -1,7 +1,5 @@
 node_modules/
 .env
-# backups do .env criados por scripts de setup (.env.bak.<UTC>): têm os mesmos
-# segredos do original e não podem cair no índice
 .env.bak.*
 data/
 tools/python/
