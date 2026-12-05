@@ -20,6 +20,9 @@ export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
 export const DEFAULT_MCP_MAX_RESULT_CHARS = 8_000;
 export const MCP_DISCOVERY_TIMEOUT_MS = 5_000;
 
+/** One `pathMap` entry: a prefix the server emits (`statics/`) and the host prefix it maps to (`/srv/gowa/statics/`). */
+export type McpPathPrefix = { from: string; to: string };
+
 export type McpServerDefinition = {
 	name: string;
 	url: string;
@@ -27,6 +30,9 @@ export type McpServerDefinition = {
 	timeoutMs: number;
 	maxResultChars: number;
 	useCacheWhenDown: boolean;
+	/** Longest `from` first. Prefixes the tool output is rewritten with, so a server that answers with paths from ITS
+	 * filesystem (`statics/media/x.jpg`, `/app/out/x`) hands the agent a path THIS host can `read`. */
+	pathMap: McpPathPrefix[];
 	/** Human description of what the server is ("WhatsApp do trabalho: ler conversas e enviar mensagens"). It rides
 	 * along in the description of every tool of this server: that is the only place an agent ever reads it. */
 	description?: string;
@@ -71,6 +77,7 @@ function parseServer(name: string, raw: unknown, where: string, log: (line: stri
 		timeoutMs: positiveInt(entry.timeoutMs, `${where}.timeoutMs`, DEFAULT_MCP_TIMEOUT_MS),
 		maxResultChars: positiveInt(entry.maxResultChars, `${where}.maxResultChars`, DEFAULT_MCP_MAX_RESULT_CHARS),
 		useCacheWhenDown: entry.useCacheWhenDown === true,
+		pathMap: pathMapOf(entry.pathMap, where),
 		...(description ? { description } : {}),
 		headers: headersOf(entry.headers, where, mode, log),
 		auth: mode,
@@ -87,6 +94,7 @@ const SERVER_KEYS = new Set([
 	"timeoutMs",
 	"maxResultChars",
 	"useCacheWhenDown",
+	"pathMap",
 	"auth",
 	"headers",
 	"description",
@@ -97,6 +105,33 @@ function warnUnknown(entry: Record<string, unknown>, known: ReadonlySet<string>,
 		if (known.has(key) || key.startsWith("$")) continue;
 		log(`[mcp] ${where}: campo "${key}" ignorado (não existe no catálogo; veja config/mcp.example.json)`);
 	}
+}
+
+/**
+ * `pathMap`: server-side prefix → host prefix. Both sides end with `/` (otherwise `statics` inside `xstatics` would
+ * match, and `/app` would swallow `/application`), and the destination is absolute: a relative destination would be
+ * resolved against each agent's own cwd, which is not what the config means.
+ */
+function pathMapOf(raw: unknown, where: string): McpPathPrefix[] {
+	const entry = objectOf(raw, `${where}.pathMap`);
+	const entries: McpPathPrefix[] = [];
+	for (const [from, value] of Object.entries(entry)) {
+		const at = `${where}.pathMap[${JSON.stringify(from)}]`;
+		if (from === "/") throw new Error(`${at}: mapear a raiz reescreveria todo caminho da saída; use o prefixo real`);
+		if (!from.trim()) throw new Error(`${at}: prefixo vazio`);
+		if (!from.endsWith("/")) throw new Error(`${at}: o prefixo deve terminar em "/" (ex.: "statics/" ou "/app/media/")`);
+		const to = optionalString(value, at);
+		if (to === undefined) throw new Error(`${at}: destino vazio`);
+		if (!to.endsWith("/")) throw new Error(`${at}: o destino deve terminar em "/" (ex.: "/srv/gowa/statics/")`);
+		if (!isAbsolute(to)) throw new Error(`${at}: o destino deve ser um caminho absoluto desta máquina (ex.: "/srv/gowa/statics/")`);
+		entries.push({ from, to });
+	}
+	return entries.sort((a, b) => b.from.length - a.from.length);
+}
+
+/** POSIX ("/x") or Windows ("C:\\x", "\\\\host\\share"). */
+function isAbsolute(path: string): boolean {
+	return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
 }
 
 /** Longest description kept in the catalog, in characters. Long enough to say what the server is, short enough that
@@ -239,7 +274,7 @@ export function loadAgentMcpBindings(
 }
 
 /** Transport fields that change the connection. `include`/`exclude`/`token` are per agent by design; these are not. */
-const TRANSPORT_FIELDS = ["url", "prefix", "auth", "headers", "timeoutMs", "maxResultChars", "useCacheWhenDown"] as const;
+const TRANSPORT_FIELDS = ["url", "prefix", "auth", "headers", "timeoutMs", "maxResultChars", "useCacheWhenDown", "pathMap"] as const;
 
 /**
  * One connection per SERVER, not per binding: `discoverMcp` opens a session per server and asks for one tool list per
@@ -324,6 +359,7 @@ function inlineServer(name: string, settings: AgentMcpSettings, agent: string, l
 		timeoutMs: settings.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS,
 		maxResultChars: settings.maxResultChars ?? DEFAULT_MCP_MAX_RESULT_CHARS,
 		useCacheWhenDown: settings.useCacheWhenDown ?? false,
+		pathMap: [],
 		...(description ? { description } : {}),
 		headers: headersOf(settings.headers, `agents.${agent}.mcps.${name}`, auth, log),
 		auth,

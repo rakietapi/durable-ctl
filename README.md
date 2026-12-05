@@ -107,7 +107,9 @@ do ambiente do shell das agentes.
 - **Enviar**: `send_file(paths, caption?)` copia os arquivos para `data/outbox/` e o gateway faz o upload no canal
   (até 10 arquivos, `DISCORD_MAX_UPLOAD_MB` cada). Durável: um restart no meio não perde nem repete o envio.
 - **Receber**: anexos que você manda são baixados para `data/scratch/<agente>/inbox/`; a agente lê com `read`
-  (imagens incluídas).
+  (imagens incluídas). Mídia que vem de MCP (foto do WhatsApp, download de um gateway) chega como caminho do
+  *server*; `pathMap` no catálogo MCP o traduz para um caminho desta máquina antes de entregar (ver "Ferramentas
+  externas").
 - **Scratchpad**: `data/scratch/<agente>/`, diretório de trabalho efêmero de cada agente (rascunhos, downloads,
   relatórios antes de enviar). Arquivos com mais de `SCRATCH_RETENTION_DAYS` (7) dias são apagados.
 
@@ -144,8 +146,8 @@ Servidores [MCP](https://modelcontextprotocol.io) (Streamable HTTP) entram como 
 
 **Catálogo** — `config/mcp.local.json` (gitignored; exemplos variados em `config/mcp.example.json`, caminho
 alternativo via `MCP_CONFIG`). Só transporte: `url`, `prefix`, `timeoutMs`, `maxResultChars`, `useCacheWhenDown`,
-`auth`, `headers`, `description`. O layout antigo (`auth.tokens`/`agents` no nível do server) é rejeitado com um
-erro de migração:
+`auth`, `headers`, `description`, `pathMap`. O layout antigo (`auth.tokens`/`agents` no nível do server) é rejeitado
+com um erro de migração:
 
 ```json
 {
@@ -179,6 +181,20 @@ erro de migração:
   (`campo "exposure" ignorado`), porque ignorar em silêncio um `headers`/`description` mal escrito é o pior caso (o
   server conecta sem credencial e ninguém entende). Chaves começando com `$` são documentação e ficam quietas — é o
   caso de `$bindings` no `config/mcp.example.json`, que mostra `include`/`exclude` reais para copiar.
+- **`pathMap`**: o server fala do filesystem **dele** (`statics/media/x.jfif`, `/app/out/x`); a agente só sabe ler o
+  **desta máquina**. O `pathMap` reescreve esses prefixos na saída da tool, antes do corte de `maxResultChars`, para
+  que o caminho entregue seja um que `read` abre de fato:
+
+  ```json
+  "pathMap": { "statics/": "/srv/gowa-statics/" }
+  ```
+
+  As duas pontas terminam em `/` (senão `statics/` casaria dentro de `xstatics/` e `/app` engoliria `/application`),
+  o destino tem de ser **absoluto** (relativo resolveria contra o cwd de cada agente, que não é o que a config quer),
+  e mapear a raiz `/` é recusado. Casar só acontece no **início de um caminho** — `outro/statics/x` fica intacto —, o
+  prefixo mais longo vence, e o valor entra no lugar da chave (contexto neutro, sem regra extra no prompt). É do
+  catálogo, não do binding: é um fato desta máquina, não do agente. Como ele pode transformar um caminho ilegível em
+  legível, quem tem `guard` precisa do destino em `readOnly` para `read`/`bash` alcançarem o arquivo.
 
 **Bindings** — o acesso por agente mora em `config/agents.local.json`, em `agents.<nome>.mcps.<server>`, com o
 token (ou `auth: "none"`) e o escopo do próprio agente:

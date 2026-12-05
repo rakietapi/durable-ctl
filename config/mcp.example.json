@@ -1,10 +1,11 @@
 {
 	"$comment": [
 		"Modelo do catálogo MCP (Streamable HTTP). Copie o que precisar para config/mcp.local.json.",
-		"Aqui mora SÓ o transporte: url, prefix, timeoutMs, maxResultChars, useCacheWhenDown, auth, headers, description.",
+		"Aqui mora SÓ o transporte: url, prefix, timeoutMs, maxResultChars, useCacheWhenDown, auth, headers, description, pathMap.",
 		"Quem acessa o quê (token + include/exclude) vai em config/agents.local.json — ver a chave $bindings no fim.",
 		"Chaves começando com $ são documentação: o loader ignora em silêncio; qualquer outra chave desconhecida gera aviso no boot.",
-		"auth: \"bearer\" (padrão) = o daemon injeta Authorization: Bearer <token do agente>. auth: \"none\" = o daemon não injeta nada, e a credencial pode vir de headers."
+		"auth: \"bearer\" (padrão) = o daemon injeta Authorization: Bearer <token do agente>. auth: \"none\" = o daemon não injeta nada, e a credencial pode vir de headers.",
+		"pathMap: {\"prefixo/do/server\": \"/prefixo/nesta/maquina/\"} reescreve caminhos que a tool devolve (as duas pontas terminam em /, o destino é absoluto) para que a agente consiga ler o arquivo com `read`."
 	],
 	"servers": {
 		"mail": {
@@ -51,6 +52,7 @@
 				"Authorization": "Basic ${GATEWAY_BASIC}",
 				"X-Device-Id": "${GATEWAY_DEVICE}"
 			},
+			"pathMap": { "statics/": "/srv/gateway/statics/" },
 			"timeoutMs": 30000
 		}
 	},

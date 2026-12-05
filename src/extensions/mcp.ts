@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, type DocumentReader, defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { allowedFor, type McpAgentAccess, type McpBindings, type McpServerDefinition } from "../config/mcp.ts";
+import { allowedFor, type McpAgentAccess, type McpBindings, type McpPathPrefix, type McpServerDefinition } from "../config/mcp.ts";
 import { matchesAny } from "../config/json.ts";
 import { findInjection } from "../guard/policy.ts";
 import { callTool, type Discovery, type McpCallResult, type McpTool } from "../mcp/client.ts";
@@ -185,6 +185,28 @@ export function renderResult(result: McpCallResult): string {
 	return blocks.join("\n\n").trim();
 }
 
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * `text` with each `pathMap` prefix replaced by its host equivalent. One pass over the longest prefixes, matched only at
+ * a token start: a server that answers "Media saved to statics/media/x.jfif" ends up with a path the agent can `read`,
+ * while "outro/statics/x" (a different path that merely contains the prefix) is left alone. Without this the path the
+ * server names does not exist on this machine, and the agent spends a turn discovering that.
+ */
+export function mapPaths(text: string, pathMap: readonly McpPathPrefix[]): string {
+	if (pathMap.length === 0 || !text) return text;
+	const byFrom = new Map(pathMap.map((entry) => [entry.from, entry.to]));
+	const alternation = [...byFrom.keys()]
+		.sort((left, right) => right.length - left.length)
+		.map(escapeRegExp)
+		.join("|");
+	// Not preceded by a word character, a dot, or a slash/backslash: the prefix must start a path, not sit inside one.
+	const pattern = new RegExp(`(?<![\\w.\\-\\\\/])(?:${alternation})`, "g");
+	return text.replace(pattern, (match) => byFrom.get(match) ?? match);
+}
+
 function cap(text: string, max: number): string {
 	if (text.length <= max) return text;
 	return `${text.slice(0, max)}\n[… ${text.length - max} chars omitidos]`;
@@ -244,9 +266,10 @@ export function createMcpExtension(plan: McpPlan, bindings: McpBindings, log: (l
 				try {
 					const result = await callTool(server, token, tool.name, (args ?? {}) as Record<string, unknown>);
 					const rendered = renderResult(result);
-					// Flags come from the whole result; the delimiter wraps the capped body.
+					// Flags come from the whole result; the delimiter wraps the capped body. Paths are rewritten BEFORE the cap so
+					// the agent never receives a truncated host path, and the cap still bounds what reaches the transcript.
 					const flags = findInjection(rendered);
-					const body = rendered ? asExternal(server, tool.name, cap(rendered, server.maxResultChars), flags, log) : "";
+					const body = rendered ? asExternal(server, tool.name, cap(mapPaths(rendered, server.pathMap), server.maxResultChars), flags, log) : "";
 					audit(log, agent, server.name, tool.name, !result.isError, body.length, Date.now() - started);
 					if (result.isError) return text(body || `[mcp] ${server.name}/${tool.name} retornou erro sem detalhe.`, true);
 					return text(body || `[mcp] ${server.name}/${tool.name}: resultado vazio.`);
